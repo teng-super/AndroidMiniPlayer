@@ -5,7 +5,7 @@ plugins {
 android {
     namespace = "com.example.androidminiplayer"
     compileSdk {
-        version = release(36) {
+        version = release(37) {
             minorApiLevel = 1
         }
     }
@@ -16,7 +16,7 @@ android {
             version = "3.22.1"
         }
     }
-    
+
     ndkVersion = "28.2.13676358"
 
     defaultConfig {
