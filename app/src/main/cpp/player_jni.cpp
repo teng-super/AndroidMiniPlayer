@@ -1,5 +1,7 @@
 #include <jni.h>
 #include <cstdio>
+#include "core/include/log.h"
+#include "core/include/ffmpeg_error.h"
 
 extern "C" {
 #include <libavutil/avutil.h>
@@ -29,5 +31,6 @@ Java_com_example_androidminiplayer_MainActivity_nativeFFmpegBanner(
             swresample_version()
     );
 
+    LOGD("FFmpeg JNI banner invoked: %s", av_version_info());
     return env->NewStringUTF(buffer);
 }

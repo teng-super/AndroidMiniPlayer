@@ -1,0 +1,62 @@
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <string>
+#include <thread>
+
+#include <jni.h>
+
+#include "core/demuxer.h"
+#include "core/video_decoder.h"
+#include "video_renderer.h"
+
+namespace mp{
+    struct JavaListener {
+        JavaVM* vm = nullptr;
+        jobject obj = nullptr;
+        jmethodID on_prepared = nullptr;//视频准备好了
+        jmethodID on_completed = nullptr;//视频播放完了
+        jmethodID on_error = nullptr;//视频播放出错
+
+        void NotifyPrepared(int w, int h);
+        void NotifyCompleted();
+        void NotifyError(int code, const std::string& msg);
+        void Release(JNIEnv* env); // 删 global ref（必须在持有 env 的线程调）
+    };//回调kotlin里面的函数，保存jid，目的是通过这几个函数让c++通知kotlin目前的视频状态
+
+    class PlayerCore{
+    public:
+        enum class State { kIdle, kPrepared, kPlaying, kPaused, kStopped };
+        explicit PlayerCore(JavaListener listener) : listener_(listener) {}
+        ~PlayerCore(); // = Stop()，RAII 兜底
+        PlayerCore(const PlayerCore&) = delete;
+        PlayerCore& operator=(const PlayerCore&) = delete;
+        bool Prepare(const std::string& path); // demuxer+decoder 就位，回调onPrepared
+
+        bool Start(); // 三个线程全部跑起来
+        void Pause(); // 渲染线程挂起 → 背压自动停住全流水线
+        void Resume();
+        void Stop(); // 停线程并 join（可重复调用）
+
+        void SetWindow(ANativeWindow* window) { renderer_.SetWindow(window); }
+        void ReleaseListener(JNIEnv* env) { listener_.Release(env); }
+        State state() const { return state_.load(); }
+
+    private:
+        void RenderLoop(); // ★ 桌面 main 消费循环的化身（第六章给实现）
+        Demuxer demuxer_; // 桌面类，原样
+        VideoDecoder decoder_; // 桌面类，原样
+        VideoRenderer renderer_; // 第六章的新类（被动，同桌面 Renderer 设计）
+
+        JavaListener listener_;
+        std::thread render_thread_;
+        std::atomic<State> state_{State::kIdle};
+        std::atomic<bool> stop_requested_{false};
+        std::mutex pause_mtx_;
+        std::condition_variable pause_cv_;
+        std::atomic<bool> paused_{false};
+        int64_t frame_interval_us_ = 33333; // 粗放节奏，Prepare 时按真实帧率算
+    };
+}
