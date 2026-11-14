@@ -1,217 +1,134 @@
-//
-// Created by 张思腾 on 2026/11/13.
-//
 #include "video_decoder.h"
 #include "log.h"
 #include "ffmpeg_error.h"
-
 #include <cerrno>
 
 namespace mp {
+VideoDecoder::~VideoDecoder() {
+    Stop();
+    frame_queue_.Clear([](AVFrame* f) { av_frame_free(&f); });
+}
 
-    VideoDecoder::~VideoDecoder() {
-        Stop();
-        frame_queue_.Clear([](AVFrame *frame) {
-            av_frame_free(&frame);
-        });
-    }
-
-    bool VideoDecoder::Open(AVCodecParameters *codecpar) {
-
-        if (!codecpar || video_ctx_) {
-            LOGE("VideoDecoder: invalid Open");
-            return false;
-        }
-
-        // 1. 根据编码格式查找解码器
-        const AVCodec *codec =
-                avcodec_find_decoder(codecpar->codec_id);
-
-        if (!codec) {
-            LOGE("Decoder not found, codec_id=%d",
-                    static_cast<int>(codecpar->codec_id));
-            return false;
-        }
-
-        // 2. 创建解码上下文
-        video_ctx_.reset(
-                avcodec_alloc_context3(codec)
-        );
-
-        if (!video_ctx_) {
-            LOGE("avcodec_alloc_context3 failed");
-            return false;
-        }
-
-        // 3. 把编码参数复制到解码上下文
-        int ret = avcodec_parameters_to_context(
-                video_ctx_.get(),
-                codecpar
-        );
-
-        if (ret < 0) {
-            LOGE("parameters_to_context failed: %d", ret);
-            video_ctx_.reset();
-            return false;
-        }
-
-        // 4. 打开解码器
-        ret = avcodec_open2(
-                video_ctx_.get(),
-                codec,
-                nullptr
-        );
-
-        if (ret < 0) {
-            LOGE("avcodec_open2 failed: %d", ret);
-            video_ctx_.reset();
-            return false;
-        }
-
-        LOGD("VideoDecoder opened successfully");
-
-        return true;
-    }
-
-    void VideoDecoder::Start(PacketQueue* packet_queue) {
-
-        if (!video_ctx_ || !packet_queue) {
-            LOGE("VideoDecoder not prepared");
-            return;
-        }
-
-        if (thread_.joinable() || frame_queue_.Closed()) {
-            LOGE("VideoDecoder cannot start");
-            return;
-        }
-
-        packet_queue_ = packet_queue;
-
-        thread_ = std::jthread(
-                [this](std::stop_token st) {
-                    Run(st);
-                }
-        );
-    }
-
-    void VideoDecoder::Run(std::stop_token st) {
-        // 1. 确认解码上下文和上游队列有效
-        if (!video_ctx_ || !packet_queue_) {
-            LOGE("VideoDecoder: invalid context or packet queue");
-            frame_queue_.Close();
-            return;
-        }
-        // 2. 发送一个 Packet，必要时处理 EAGAIN 并重试
-        auto sendPacket = [&](const AVPacket* pkt) -> bool {
-
-            while (!st.stop_requested()) {
-                int ret = avcodec_send_packet(
-                        video_ctx_.get(),
-                        pkt
-                );
-
-                if (ret == AVERROR(EAGAIN)) {
-                    // 当前 Packet 还没有被接收！
-                    // 先取走解码器内部已有的 Frame
-                    if (!DrainFrames(st)) {
-                        return false;
-                    }
-                    // 重新提交同一个 Packet
-                    continue;
-                }
-                if (ret < 0) {
-                    LOGE("send_packet failed: %s",
-                            AvErr(ret).c_str());
-                    return false;
-                }
-                // 发送成功
-                return true;
-            }
-            return false;
-        };
-        // 3. 正式解码循环
-        while (!st.stop_requested()) {
-
-            // 从 Demuxer 的 PacketQueue 取出压缩包
-            auto opt = packet_queue_->pop();
-            if (!opt) {
-                // 没有更多 Packet
-                if (!st.stop_requested()) {
-                    // 告诉解码器输入结束，排出内部缓存的剩余帧
-                    if (sendPacket(nullptr)) {
-                        DrainFrames(st);
-                    }
-                }
-                break;
-            }
-
-            // 接管这个 AVPacket 的所有权
-            AVPacketPtr pkt(*opt);
-            // 将 Packet 交给解码器
-            if (!sendPacket(pkt.get())) {
-                break;
-            }
-            // 取出当前能够解码出来的 Frame
-            if (!DrainFrames(st)) {
-                break;
-            }
-        }
-
-        // 4. 告诉下游：不会再产生新的视频帧
-        frame_queue_.Close();
-        LOGD("VideoDecoder thread exiting");
-    }
-
-    bool VideoDecoder::DrainFrames(std::stop_token st) {
-        while (!st.stop_requested()) {
-            // 1. 创建 AVFrame
-            auto frame = MakeFrame();
-
-            if (!frame) {
-                LOGE("av_frame_alloc failed");
-                return false;
-            }
-
-            // 2. 尝试接收解码结果
-            int ret = avcodec_receive_frame(
-                    video_ctx_.get(),
-                    frame.get()
-            );
-
-            if (ret == AVERROR(EAGAIN)) {
-                return true;
-            }
-
-            if (ret == AVERROR_EOF) {
-                return false;
-            }
-
-            if (ret < 0) {
-                LOGE("receive_frame failed: %d", ret);
-                return false;
-            }
-
-            // 3. 将帧交给 FrameQueue
-            AVFrame* raw = frame.release();
-
-            if (!frame_queue_.push(raw)) {
-                av_frame_free(&raw);
-                return false;
-            }
-        }
-
+bool VideoDecoder::Open(AVCodecParameters* codecpar) {
+    if (!codecpar || video_ctx_) {
+        LOGE("VideoDecoder::Open invalid state");
         return false;
     }
+    const AVCodec* codec = avcodec_find_decoder(codecpar->codec_id);
+    if (!codec) {
+        LOGE("Decoder not found: codec_id=%d", static_cast<int>(codecpar->codec_id));
+        return false;
+    }
+    video_ctx_.reset(avcodec_alloc_context3(codec));
+    if (!video_ctx_) {
+        LOGE("avcodec_alloc_context3 failed");
+        return false;
+    }
+    int ret = avcodec_parameters_to_context(video_ctx_.get(), codecpar);
+    if (ret >= 0) ret = avcodec_open2(video_ctx_.get(), codec, nullptr);
+    if (ret < 0) {
+        LOGE("decoder open: %s", AvErr(ret).c_str());
+        video_ctx_.reset();
+        return false;
+    }
+    LOGD("VideoDecoder opened: %dx%d", video_ctx_->width, video_ctx_->height);
+    return true;
+}
 
-    void VideoDecoder::Stop() {
+void VideoDecoder::Start(PacketQueue* packet_queue) {
+    if (!video_ctx_ || !packet_queue || thread_.joinable() || frame_queue_.Closed()
+        || result_.load() != Result::kNotStarted) {
+        LOGE("VideoDecoder::Start invalid state");
+        return;
+    }
+    packet_queue_ = packet_queue;
+    thread_ = std::jthread([this](std::stop_token st) { Run(st); });
+}
 
-        thread_.request_stop();
+VideoDecoder::DrainStatus VideoDecoder::DrainFrames(std::stop_token st) {
+    while (!st.stop_requested()) {
+        AVFramePtr frame = MakeFrame();
+        if (!frame) {
+            LOGE("av_frame_alloc failed");
+            return DrainStatus::kError;
+        }
+        const int ret = avcodec_receive_frame(video_ctx_.get(), frame.get());
+        if (ret == AVERROR(EAGAIN)) return DrainStatus::kNeedInput;
+        if (ret == AVERROR_EOF) return DrainStatus::kEof;
+        if (ret < 0) {
+            LOGE("avcodec_receive_frame: %s", AvErr(ret).c_str());
+            return DrainStatus::kError;
+        }
+        AVFrame* raw = frame.get();
+        if (!frame_queue_.push(raw)) return DrainStatus::kStopped;
+        (void)frame.release(); // 入队成功后，帧所有权移交队列
+    }
+    return DrainStatus::kStopped;
+}
 
+void VideoDecoder::Run(std::stop_token st) {
+    if (!video_ctx_ || !packet_queue_) {
+        LOGE("VideoDecoder::Run invalid state");
+        result_.store(Result::kError);
         frame_queue_.Close();
+        return;
+    }
 
-        if (thread_.joinable()) {
-            thread_.join();
+    auto sendPacket = [&](const AVPacket* pkt) -> bool {
+        while (!st.stop_requested()) {
+            const int ret = avcodec_send_packet(video_ctx_.get(), pkt);
+            if (ret == AVERROR(EAGAIN)) {
+                // 原 Packet 保留在 AVPacketPtr 中，取完输出后重试同一 Packet
+                const DrainStatus status = DrainFrames(st);
+                if (status == DrainStatus::kNeedInput) continue;
+                if (status == DrainStatus::kError ||
+                    status == DrainStatus::kEof) result_.store(Result::kError);
+                return false;
+            }
+            if (ret < 0) {
+                LOGE("avcodec_send_packet: %s", AvErr(ret).c_str());
+                result_.store(Result::kError);
+                return false;
+            }
+            return true;
+        }
+        return false;
+    };
+
+    while (!st.stop_requested()) {
+        auto opt = packet_queue_->pop();
+        if (!opt) {
+            if (!st.stop_requested() && sendPacket(nullptr)) {
+                // NULL packet 表示自然输入 EOF：必须收完缓存帧直到解码器 EOF
+                const DrainStatus status = DrainFrames(st);
+                if (status == DrainStatus::kEof) result_.store(Result::kEof);
+                else if (status == DrainStatus::kError ||
+                         status == DrainStatus::kNeedInput) result_.store(Result::kError);
+            }
+            break;
+        }
+        AVPacketPtr pkt(*opt);
+        if (!sendPacket(pkt.get())) break;
+        const DrainStatus status = DrainFrames(st);
+        if (status != DrainStatus::kNeedInput) {
+            if (status == DrainStatus::kError || status == DrainStatus::kEof)
+                result_.store(Result::kError);
+            break;
         }
     }
 
+    if (result_.load() == Result::kNotStarted)
+        result_.store(st.stop_requested() ? Result::kStopped : Result::kError);
+    frame_queue_.Close();
+    LOGD("VideoDecoder thread exiting, result=%d", static_cast<int>(result_.load()));
 }
+
+void VideoDecoder::Stop() {
+    thread_.request_stop();
+    // 唤醒两种潜在阻塞：上游空队列 pop，以及下游满队列 push。
+    // packet_queue_ 是借用指针，Stop 时上游 Demuxer 必须仍然存活。
+    if (packet_queue_) packet_queue_->Close();
+    frame_queue_.Close();
+    if (thread_.joinable()) thread_.join();
+}
+} // namespace mp
