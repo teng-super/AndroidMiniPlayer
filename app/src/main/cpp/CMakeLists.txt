@@ -29,8 +29,6 @@ add_library(player SHARED
         player_jni.cpp
         core/source/demuxer.cpp
         core/source/video_decoder.cpp
-        player_core.cpp
-        video_renderer.cpp
 )
 
 # NDK r28c / libc++ 19：启用实验性 C++ 标准库功能
@@ -47,8 +45,7 @@ target_include_directories(player PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/core/include"
 )
 
-find_library(log-lib log) # Android Logcat
-find_library(android-lib android) # ANativeWindow
+find_library(log-lib log)#这是一个日志库
 # 链接 FFmpeg
 target_link_libraries(player PRIVATE
         avformat
@@ -57,5 +54,4 @@ target_link_libraries(player PRIVATE
         swresample
         avutil
         ${log-lib}
-        ${android-lib}
 )

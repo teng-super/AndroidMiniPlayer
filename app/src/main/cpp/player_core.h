@@ -1,62 +1,62 @@
 #pragma once
+
 #include <atomic>
 #include <condition_variable>
-#include <cstdint>
 #include <mutex>
-#include <stop_token>
 #include <string>
 #include <thread>
+
 #include <jni.h>
-#include "demuxer.h"
-#include "video_decoder.h"
+
+#include "core/demuxer.h"
+#include "core/video_decoder.h"
 #include "video_renderer.h"
 
-namespace mp {
-struct JavaListener {
-    JavaVM* vm = nullptr;
-    jobject obj = nullptr; // global reference, created by JNI owner
-    jmethodID on_prepared = nullptr;
-    jmethodID on_completed = nullptr;
-    jmethodID on_error = nullptr;
-    void NotifyPrepared(int w, int h);
-    void NotifyCompleted();
-    void NotifyError(int code, const std::string& msg);
-    void Release(JNIEnv* env);
-};
+namespace mp{
+    struct JavaListener {
+        JavaVM* vm = nullptr;
+        jobject obj = nullptr;
+        jmethodID on_prepared = nullptr;//视频准备好了
+        jmethodID on_completed = nullptr;//视频播放完了
+        jmethodID on_error = nullptr;//视频播放出错
 
-class PlayerCore {
-public:
-    enum class State { kIdle, kPrepared, kPlaying, kPaused, kStopped, kFailed };
-    explicit PlayerCore(JavaListener listener) : listener_(listener) {}
-    ~PlayerCore();
-    PlayerCore(const PlayerCore&) = delete;
-    PlayerCore& operator=(const PlayerCore&) = delete;
+        void NotifyPrepared(int w, int h);
+        void NotifyCompleted();
+        void NotifyError(int code, const std::string& msg);
+        void Release(JNIEnv* env); // 删 global ref（必须在持有 env 的线程调）
+    };//回调kotlin里面的函数，保存jid，目的是通过这几个函数让c++通知kotlin目前的视频状态
 
-    bool Prepare(const std::string& path);
-    bool Start();
-    void Pause();
-    void Resume();
-    void Stop();
+    class PlayerCore{
+    public:
+        enum class State { kIdle, kPrepared, kPlaying, kPaused, kStopped };
+        explicit PlayerCore(JavaListener listener) : listener_(listener) {}
+        ~PlayerCore(); // = Stop()，RAII 兜底
+        PlayerCore(const PlayerCore&) = delete;
+        PlayerCore& operator=(const PlayerCore&) = delete;
+        bool Prepare(const std::string& path); // demuxer+decoder 就位，回调onPrepared
 
-    // 接管 JNI 传入的 acquired ANativeWindow 引用
-    void SetWindow(ANativeWindow* window) { renderer_.SetWindow(window); }
-    void ReleaseListener(JNIEnv* env) { listener_.Release(env); }
-    State state() const { return state_.load(); }
+        bool Start(); // 三个线程全部跑起来
+        void Pause(); // 渲染线程挂起 → 背压自动停住全流水线
+        void Resume();
+        void Stop(); // 停线程并 join（可重复调用）
 
-private:
-    // 控制方法必须由同一个上层执行器串行调用；SetWindow 可来自 Surface 回调。
-    void RenderLoop(std::stop_token st);
-    Demuxer demuxer_;
-    VideoDecoder decoder_;
-    VideoRenderer renderer_;
-    JavaListener listener_;
+        void SetWindow(ANativeWindow* window) { renderer_.SetWindow(window); }
+        void ReleaseListener(JNIEnv* env) { listener_.Release(env); }
+        State state() const { return state_.load(); }
 
-    std::jthread render_thread_;
-    std::atomic<State> state_{State::kIdle};
-    std::atomic<bool> stop_requested_{false};
-    std::mutex pause_mtx_;
-    std::condition_variable pause_cv_;
-    std::atomic<bool> paused_{false};
-    int64_t frame_interval_us_ = 33333; // A2 阶段固定帧间隔，A4 再做 A/V sync
-};
-} // namespace mp
+    private:
+        void RenderLoop(); // ★ 桌面 main 消费循环的化身（第六章给实现）
+        Demuxer demuxer_; // 桌面类，原样
+        VideoDecoder decoder_; // 桌面类，原样
+        VideoRenderer renderer_; // 第六章的新类（被动，同桌面 Renderer 设计）
+
+        JavaListener listener_;
+        std::thread render_thread_;
+        std::atomic<State> state_{State::kIdle};
+        std::atomic<bool> stop_requested_{false};
+        std::mutex pause_mtx_;
+        std::condition_variable pause_cv_;
+        std::atomic<bool> paused_{false};
+        int64_t frame_interval_us_ = 33333; // 粗放节奏，Prepare 时按真实帧率算
+    };
+}
