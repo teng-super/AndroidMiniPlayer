@@ -94,6 +94,74 @@ namespace mp {
         );
     }
 
+    void VideoDecoder::Run(std::stop_token st) {
+        // 1. 确认解码上下文和上游队列有效
+        if (!video_ctx_ || !packet_queue_) {
+            LOGE("VideoDecoder: invalid context or packet queue");
+            frame_queue_.Close();
+            return;
+        }
+        // 2. 发送一个 Packet，必要时处理 EAGAIN 并重试
+        auto sendPacket = [&](const AVPacket* pkt) -> bool {
+
+            while (!st.stop_requested()) {
+                int ret = avcodec_send_packet(
+                        video_ctx_.get(),
+                        pkt
+                );
+
+                if (ret == AVERROR(EAGAIN)) {
+                    // 当前 Packet 还没有被接收！
+                    // 先取走解码器内部已有的 Frame
+                    if (!DrainFrames(st)) {
+                        return false;
+                    }
+                    // 重新提交同一个 Packet
+                    continue;
+                }
+                if (ret < 0) {
+                    LOGE("send_packet failed: %s",
+                            AvErr(ret).c_str());
+                    return false;
+                }
+                // 发送成功
+                return true;
+            }
+            return false;
+        };
+        // 3. 正式解码循环
+        while (!st.stop_requested()) {
+
+            // 从 Demuxer 的 PacketQueue 取出压缩包
+            auto opt = packet_queue_->pop();
+            if (!opt) {
+                // 没有更多 Packet
+                if (!st.stop_requested()) {
+                    // 告诉解码器输入结束，排出内部缓存的剩余帧
+                    if (sendPacket(nullptr)) {
+                        DrainFrames(st);
+                    }
+                }
+                break;
+            }
+
+            // 接管这个 AVPacket 的所有权
+            AVPacketPtr pkt(*opt);
+            // 将 Packet 交给解码器
+            if (!sendPacket(pkt.get())) {
+                break;
+            }
+            // 取出当前能够解码出来的 Frame
+            if (!DrainFrames(st)) {
+                break;
+            }
+        }
+
+        // 4. 告诉下游：不会再产生新的视频帧
+        frame_queue_.Close();
+        LOGD("VideoDecoder thread exiting");
+    }
+
     bool VideoDecoder::DrainFrames(std::stop_token st) {
         while (!st.stop_requested()) {
             // 1. 创建 AVFrame
