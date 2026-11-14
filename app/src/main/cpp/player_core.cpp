@@ -173,8 +173,11 @@ void PlayerCore::Stop() {
     pause_cv_.notify_all();
 
     // Stop() 是取消而非自然 EOF：叫醒 packet/frame 阻塞等待后才能 join。
-    demuxer_.Stop();
-    decoder_.Stop();
+    // 先关闭 decoder 的上下游队列，唤醒可能阻塞在 PacketQueue::push
+    // 或 FrameQueue::push/pop 的工作线程；切勿先 join Demuxer，
+    // 否则“满 packet 队列 + 满 frame 队列 + 暂停”可能死锁。
+    decoder_.Stop(); // Close packet/frame queues and join decoder
+    demuxer_.Stop(); // demux push 已被唤醒，再 join demux
     if (render_thread_.joinable()) render_thread_.join();
     state_.store(State::kStopped);
 }
