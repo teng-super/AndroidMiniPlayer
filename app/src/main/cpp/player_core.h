@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -28,7 +29,7 @@ namespace mp{
 
     class PlayerCore{
     public:
-        enum class State { kIdle, kPrepared, kPlaying, kPaused, kStopped };
+        enum class State { kIdle, kPrepared, kPlaying, kPaused, kStopped, kError };
         explicit PlayerCore(JavaListener listener) : listener_(listener) {}
         ~PlayerCore(); // = Stop()，RAII 兜底
         PlayerCore(const PlayerCore&) = delete;

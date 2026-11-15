@@ -2,7 +2,7 @@
 // Created by 张思腾 on 2026/11/13.
 //
 #include "player_core.h"
-#include <unistd.h> // usleep
+#include <chrono>  // 可中断的帧间隔等待
 #include "core/include/ffmpeg_error.h"
 #include "core/include/log.h"
 namespace mp {
@@ -46,8 +46,12 @@ namespace mp {
             LOGE("NotifyPrepared: AttachCurrentThread failed");
             return;
         }
-        guard.env()->CallVoidMethod(obj, on_prepared, w, h);
-        if (guard.env()->ExceptionCheck()) guard.env()->ExceptionClear();//如果检查到错误，
+        env->CallVoidMethod(obj, on_prepared, w, h);
+        if (env->ExceptionCheck()) {
+            LOGE("NotifyPrepared: Java callback threw an exception");
+            env->ExceptionDescribe();
+            env->ExceptionClear();
+        }
     }
 
     void JavaListener::NotifyCompleted() {
@@ -58,22 +62,42 @@ namespace mp {
             LOGE("NotifyCompleted: failed to get JNIEnv");
             return;
         }
-        guard.env()->CallVoidMethod(obj, on_completed);
-        if (guard.env()->ExceptionCheck()) guard.env()->ExceptionClear();
+        env->CallVoidMethod(obj, on_completed);
+        if (env->ExceptionCheck()) {
+            LOGE("NotifyCompleted: Java callback threw an exception");
+            env->ExceptionDescribe();
+            env->ExceptionClear();
+        }
     }
 
     void JavaListener::NotifyError(int code, const std::string& msg) {
-        if (!vm || !obj) return;
+        if (!vm || !obj || !on_error) {
+            LOGE("NotifyError: invalid callback target");
+            return;
+        }
         ScopedAttach guard(vm);
         JNIEnv* env = guard.env();
         if (!env) {
-            LOGE("NotifyCompleted: failed to get JNIEnv");
+            LOGE("NotifyError: failed to get JNIEnv");
             return;
         }
-        jstring jmsg = guard.env()->NewStringUTF(msg.c_str());//这个会产生一个局部引用
-        guard.env()->CallVoidMethod(obj, on_error, code, jmsg);
-        if (guard.env()->ExceptionCheck()) guard.env()->ExceptionClear();
-        guard.env()->DeleteLocalRef(jmsg);//删除
+        jstring jmsg = env->NewStringUTF(msg.c_str());
+        if (!jmsg) {
+            LOGE("NotifyError: NewStringUTF failed");
+            if (env->ExceptionCheck()) {
+                env->ExceptionDescribe();
+                env->ExceptionClear();
+            }
+            return;
+        }
+
+        env->CallVoidMethod(obj, on_error, code, jmsg);
+        if (env->ExceptionCheck()) {
+            LOGE("NotifyError: Java callback threw an exception");
+            env->ExceptionDescribe();
+            env->ExceptionClear();
+        }
+        env->DeleteLocalRef(jmsg);
     }
 
     void JavaListener::Release(JNIEnv* env) {
@@ -92,15 +116,25 @@ namespace mp {
 
 //=======play_core========
     PlayerCore::~PlayerCore() {
-        Stop();
+        Stop();  // 等待所有可能使用 listener_ 的工作线程退出
+        if (listener_.obj) {
+            ScopedAttach attach(listener_.vm);
+            if (attach.env()) {
+                listener_.Release(attach.env());
+            } else {
+                LOGE("~PlayerCore: cannot release JNI global reference");
+            }
+        }
     }
     bool PlayerCore::Prepare(const std::string& path) {
         if (state_.load() != State::kIdle) return false;
         if (!demuxer_.Open(path)) {
+            state_.store(State::kError);
             listener_.NotifyError(-1, "open failed");
             return false;
         }
-        if (!decoder_.Open(demuxer_.video_codecpar())) { // 裁剪漏 decoder 在这暴露
+        if (!decoder_.Open(demuxer_.video_codecpar())) {
+            state_.store(State::kError);
             listener_.NotifyError(-2, "decoder open failed");
             return false;
         }
@@ -117,86 +151,117 @@ namespace mp {
     }
 
     bool PlayerCore::Start() {
-        // ① 确认播放器已经完成准备
         if (state_.load() != State::kPrepared) {
             LOGE("Start: wrong state");
             return false;
         }
 
-        // ② 清除停止标志
-        stop_requested_ = false;
-        paused_ = false;
+        // 这是一次性播放的 A2 基线：队列 Close 后不能直接重启。
+        stop_requested_.store(false);
+        {
+            std::lock_guard<std::mutex> lock(pause_mtx_);
+            paused_.store(false);
+        }
 
-        // ③ 启动解封装线程
-        demuxer_.Start();
+        if (!demuxer_.Start()) {
+            state_.store(State::kError);
+            listener_.NotifyError(-3, "demux thread start failed");
+            return false;
+        }
+        if (!decoder_.Start(&demuxer_.video_packet_queue())) {
+            demuxer_.Stop();
+            state_.store(State::kError);
+            listener_.NotifyError(-4, "decode thread start failed");
+            return false;
+        }
 
-        // ④ 启动解码线程
-        decoder_.Start(&demuxer_.video_packet_queue());
-
-        // ⑤ 启动渲染线程
-        render_thread_ = std::thread(&PlayerCore::RenderLoop,this);//创建一个线程，让它在当前 PlayerCore 对象上执行 RenderLoop()
-        // 为什么要传 this？因为 RenderLoop() 是一个非静态成员函数。
-
-        // ⑥ 更新播放器状态
-        state_ = State::kPlaying;
-
+        // 三条线程共享 PlayerCore 成员，析构前必须全部 join。
+        state_.store(State::kPlaying);
+        render_thread_ = std::thread(&PlayerCore::RenderLoop, this);
         return true;
     }
 
     void PlayerCore::RenderLoop() {
         bool first_frame_rendered = false;
-        while (!stop_requested_) {
-            if (paused_.load()) {
+        const auto interval = std::chrono::microseconds(
+                frame_interval_us_ > 0 ? frame_interval_us_ : 1);
+
+        while (!stop_requested_.load()) {
+            // wait 的判断与 Pause/Resume/Stop 的状态更新使用同一把锁，
+            // 避免检查 paused_ 与进入等待之间丢失唤醒。
+            {
                 std::unique_lock<std::mutex> lock(pause_mtx_);
-                pause_cv_.wait(lock,[this] {
-                        return !paused_.load() || stop_requested_.load();
-                    }
-                );
-                continue;
+                pause_cv_.wait(lock, [this] {
+                    return !paused_.load() || stop_requested_.load();
+                });
             }
+            if (stop_requested_.load()) break;
 
             auto opt = decoder_.frame_queue().pop();
             if (!opt) {
+                // 可能是自然 EOF、解码失败或 Stop 导致队列关闭。
+                // 暂时不在此处误报 NotifyCompleted；下一步结合终止状态判断。
                 break;
             }
 
-            AVFrame* frame = *opt;
-
-            bool success = renderer_.RenderFrame(frame);
-
+            AVFramePtr frame(*opt); // pop() 返回的裸指针在此交给 RAII 管理
+            if (stop_requested_.load()) break;
+            const bool success = renderer_.RenderFrame(frame.get());
             if (success && !first_frame_rendered) {
                 first_frame_rendered = true;
-
-                LOGD(
-                        "FIRST FRAME RENDERED: %dx%d pts=%lld",
-                        frame->width,
-                        frame->height,
-                        static_cast<long long>(frame->pts)
-                );
+                LOGD("FIRST FRAME RENDERED: %dx%d pts=%lld",
+                     frame->width, frame->height,
+                     static_cast<long long>(frame->pts));
             }
-            av_frame_free(&frame);
 
-            usleep(static_cast<useconds_t>(frame_interval_us_));
+            // 保留 A2 的粗略帧间隔；与 usleep 不同，Pause/Stop 能唤醒它。
+            std::unique_lock<std::mutex> lock(pause_mtx_);
+            pause_cv_.wait_for(lock, interval, [this] {
+                return paused_.load() || stop_requested_.load();
+            });
         }
+        LOGD("PlayerCore::RenderLoop exiting");
     }
 
     void PlayerCore::Pause() {
-        if (state_.load() != State::kPlaying) {
-            return;
+        if (state_.load() != State::kPlaying) return;
+        {
+            std::lock_guard<std::mutex> lock(pause_mtx_);
+            paused_.store(true);
+            state_.store(State::kPaused);
         }
-
-        paused_.store(true);
-        state_.store(State::kPaused);
+        pause_cv_.notify_all();
     }
 
     void PlayerCore::Resume() {
-        if (state_.load() != State::kPaused) {
-            return;
+        if (state_.load() != State::kPaused) return;
+        {
+            std::lock_guard<std::mutex> lock(pause_mtx_);
+            paused_.store(false);
+            state_.store(State::kPlaying);
         }
-
-        paused_.store(false);
         pause_cv_.notify_all();
-        state_.store(State::kPlaying);
     }
 
-}
+    void PlayerCore::Stop() {
+        // 先发出取消信号并唤醒暂停线程，再关闭上下游队列。
+        stop_requested_.store(true);
+        {
+            std::lock_guard<std::mutex> lock(pause_mtx_);
+            paused_.store(false);
+        }
+        pause_cv_.notify_all();
+
+        // VideoDecoder::Stop 会关闭借用的 PacketQueue 和自己的 FrameQueue，
+        // 分别唤醒阻塞的 demux push、decoder pop/push、render pop。
+        // Demuxer 在 Decoder 停止期间必须仍然存活。
+        decoder_.Stop();
+        demuxer_.Stop();
+
+        if (render_thread_.joinable()) {
+            render_thread_.join();
+        }
+        state_.store(State::kStopped);
+    }
+
+} // namespace mp

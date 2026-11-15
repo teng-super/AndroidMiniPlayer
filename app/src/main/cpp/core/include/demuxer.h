@@ -26,7 +26,7 @@ namespace mp {
         bool Open(const std::string& path);
 
         // 启动/停止读包线程
-        void Start();
+        bool Start();
         void Stop();
 
         // 视频流信息

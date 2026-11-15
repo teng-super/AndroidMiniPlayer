@@ -24,7 +24,7 @@ namespace mp {
         bool Open(AVCodecParameters* codecpar);
 
         // 启动解码线程
-        void Start(PacketQueue* packet_queue);
+        bool Start(PacketQueue* packet_queue);
 
         // 停止解码线程
         void Stop();

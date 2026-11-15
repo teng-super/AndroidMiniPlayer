@@ -73,25 +73,20 @@ namespace mp {
         return true;
     }
 
-    void VideoDecoder::Start(PacketQueue* packet_queue) {
-
+    bool VideoDecoder::Start(PacketQueue* packet_queue) {
         if (!video_ctx_ || !packet_queue) {
             LOGE("VideoDecoder not prepared");
-            return;
+            return false;
         }
-
         if (thread_.joinable() || frame_queue_.Closed()) {
             LOGE("VideoDecoder cannot start");
-            return;
+            return false;
         }
-
         packet_queue_ = packet_queue;
-
-        thread_ = std::jthread(
-                [this](std::stop_token st) {
-                    Run(st);
-                }
-        );
+        thread_ = std::jthread([this](std::stop_token st) {
+            Run(st);
+        });
+        return true;
     }
 
     void VideoDecoder::Run(std::stop_token st) {

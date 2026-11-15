@@ -74,23 +74,19 @@ namespace mp {
         return true;
     }
 
-    void Demuxer::Start() {
-
-        if (!fmt_ctx_ || !has_video()) {
-            LOGE("Demuxer not prepared");
-            return;
+    bool Demuxer::Start() {
+        if (!fmt_ctx_ || !has_video() || video_packet_queue_.Closed()) {
+            LOGE("Demuxer not prepared or packet queue already closed");
+            return false;
         }
-
         if (thread_.joinable()) {
             LOGE("Demuxer already started");
-            return;
+            return false;
         }
-
-        thread_ = std::jthread(
-                [this](std::stop_token st) {
-                    Run(st);
-                }
-        );
+        thread_ = std::jthread([this](std::stop_token st) {
+            Run(st);
+        });
+        return true;
     }
 
     void Demuxer::Run(std::stop_token st) {
