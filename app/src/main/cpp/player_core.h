@@ -8,8 +8,8 @@
 
 #include <jni.h>
 
-#include "core/demuxer.h"
-#include "core/video_decoder.h"
+#include "demuxer.h"
+#include "video_decoder.h"
 #include "video_renderer.h"
 
 namespace mp{

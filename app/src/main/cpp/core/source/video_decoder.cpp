@@ -207,6 +207,11 @@ namespace mp {
 
         thread_.request_stop();
 
+        // 唤醒可能阻塞在上游 pop() 的解码线程，也会唤醒可能阻塞在上游 push() 的 Demuxer
+        if (packet_queue_) {
+            packet_queue_->Close();
+        }
+
         frame_queue_.Close();
 
         if (thread_.joinable()) {
