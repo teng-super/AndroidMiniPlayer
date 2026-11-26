@@ -17,12 +17,20 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:padding="8dp"
-        android:text="idle" />
+        android:gravity="center"
+        android:text= "当前状态" />
 
     <Button
         android:id="@+id/playButton"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="Play" />
+        android:text="播放" />
+
+    <Button
+        android:id="@+id/playgroundButton"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="OpenGL 播放界面" />
+
 
 </LinearLayout>

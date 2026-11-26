@@ -11,6 +11,8 @@ import androidx.appcompat.app.AppCompatActivity
 import java.io.File
 import java.io.IOException
 
+import android.content.Intent
+
 class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
 
     companion object {
@@ -35,6 +37,18 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
         renderView = findViewById(R.id.renderView)
         statusText = findViewById(R.id.statusText)
         playButton = findViewById(R.id.playButton)
+
+        findViewById<Button>(
+            R.id.playgroundButton
+        ).setOnClickListener {
+
+            startActivity(
+                Intent(//Intent 是 Android 中用于描述一个操作意图的对象。
+                    this,
+                    GlPlaygroundActivity::class.java
+                )
+            )
+        }
 
         // ③ 创建 Kotlin 播放器壳
         val p = MiniPlayer(this)
