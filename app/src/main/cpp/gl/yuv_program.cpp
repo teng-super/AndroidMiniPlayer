@@ -820,7 +820,7 @@ namespace mp {
             // 如果正在使用这个 Program，先解除使用。
             GLint current = 0;
 
-            glGetIntegerv(GL_CURRENT_PROGRAM, &current);
+            glGetIntegerv(GL_CURRENT_PROGRAM, &current);//查询当前programID
 
             if (static_cast<GLuint>(current) == program_) {
                 glUseProgram(0);

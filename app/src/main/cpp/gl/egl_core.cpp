@@ -207,19 +207,16 @@ namespace mp{
         return height;
     }
 
-    void EglCore::Release() {
+    bool EglCore::Release() {
 
-        // 防止重复释放
         if (display_ == EGL_NO_DISPLAY) {
-            return;
+            return true;
         }
 
-        // 1. 解绑并销毁 EGLSurface
         if (!DestroyWindowSurface()) {
-            return;
+            return false;
         }
 
-        // 2. 销毁 EGLContext
         if (context_ != EGL_NO_CONTEXT) {
 
             if (!eglDestroyContext(display_, context_)) {
@@ -227,26 +224,26 @@ namespace mp{
                 LOGE("eglDestroyContext failed: 0x%x",
                         eglGetError());
 
-                return;
+                return false;
             }
 
             context_ = EGL_NO_CONTEXT;
         }
 
-        // 3. 终止 EGL 显示连接
-        if (!eglTerminate(display_)) {
+        if (!eglTerminate(display_)) {//用于终止和释放与特定 EGLDisplay 关联的所有 EGL 资源的函数
 
-            LOGE("eglTerminate failed: 0x%x", eglGetError());
+            LOGE("eglTerminate failed: 0x%x",
+                    eglGetError());
 
-            return;
+            return false;
         }
 
         display_ = EGL_NO_DISPLAY;
-
-        // Config 不需要单独销毁
         config_ = nullptr;
 
         LOGD("[EglCore] released");
+
+        return true;
     }
 
 }

@@ -38,7 +38,7 @@ namespace mp {
         bool SwapBuffers();
 
         // 释放全部 EGL 资源
-        void Release();
+        bool Release();
 
         // 判断当前是否持有 EGLSurface
         bool has_surface() const {
