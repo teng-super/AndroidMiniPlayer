@@ -6,6 +6,7 @@
 #include <mutex>
 #include <android/native_window.h>
 #include "ffmpeg_raii.h"
+#include "i_video_renderer.h"
 
 extern "C" {
 #include "libavutil/frame.h"
@@ -13,17 +14,52 @@ extern "C" {
 }
 namespace mp {
 
-    class VideoRenderer {
+    class VideoRenderer : public IVideoRenderer {
     public:
         VideoRenderer() = default;
-        ~VideoRenderer();
+        ~VideoRenderer() override;
         VideoRenderer(const VideoRenderer&) = delete;
         VideoRenderer& operator=(const VideoRenderer&) = delete;
 
         // 接管外部传入的 ANativeWindow 引用
         void SetWindow(ANativeWindow* window);//surface窗口不会一直存在
-        // 渲染一帧视频
-        bool RenderFrame(const AVFrame* frame);
+
+        // ========== 窗口控制接口 ==========
+
+        uint64_t QueueWindow(ANativeWindow* window) override {
+
+                SetWindow(window);
+
+                return 0;
+        }
+
+        void WaitWindowApplied(uint64_t ticket) override {
+                // CPU 后端已经同步完成，无需等待
+        }
+
+        bool HasPendingWindow() const override {
+                return false;
+        }
+
+        // ========== 滤镜接口 ==========
+
+        void SetGrayscale(bool on) override {
+                // 当前 CPU 后端不支持灰度滤镜
+        }
+
+        // ========== 渲染线程接口 ==========
+
+        void OnRenderThreadStart() override {
+        }
+
+        void ApplyPendingWindow() override {
+        }
+
+        bool RenderFrame(const AVFrame* frame) override;
+
+        void OnRenderThreadExit() override {
+                SetWindow(nullptr);
+        }
 
     private:
         // 准备 swscale 上下文与 RGBA 中转帧

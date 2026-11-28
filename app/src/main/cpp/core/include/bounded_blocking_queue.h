@@ -56,6 +56,23 @@ namespace mp{
             return item;
         }
 
+        std::optional<T> try_pop() {
+
+            std::lock_guard<std::mutex> lock(mtx);//这个不会阻塞所以不用条件变量
+
+            if (q.empty()) {
+                return std::nullopt;
+            }
+
+            T item = std::move(q.front());
+
+            q.pop();
+
+            pro_cv.notify_one();
+
+            return item;
+        }
+
         void Close(){
             std::lock_guard<std::mutex> lk(mtx);
             stop_.store(true);//原子写入
@@ -63,6 +80,13 @@ namespace mp{
             //我再说两句，这里如果不唤醒，待会join的时候这堆线程还睡着了，直接死锁
             pro_cv.notify_all();
             con_cv.notify_all();
+        }
+
+        bool ClosedAndEmpty() const {
+
+            std::lock_guard<std::mutex> lock(mtx);
+
+            return stop_.load() && q.empty();
         }
 
         // 清空队列（用于 seek 时丢弃残留数据）

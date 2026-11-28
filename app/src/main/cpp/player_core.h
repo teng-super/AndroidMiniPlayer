@@ -11,7 +11,9 @@
 
 #include "demuxer.h"
 #include "video_decoder.h"
-#include "video_renderer.h"
+#include <memory>
+#include "i_video_renderer.h"
+#include "control_pulse.h"
 
 namespace mp{
     struct JavaListener {
@@ -30,7 +32,10 @@ namespace mp{
     class PlayerCore{
     public:
         enum class State { kIdle, kPrepared, kPlaying, kPaused, kStopped, kError };
-        explicit PlayerCore(JavaListener listener) : listener_(listener) {}
+        explicit PlayerCore(
+                JavaListener listener,
+                bool use_gl = false
+        );
         ~PlayerCore(); // = Stop()，RAII 兜底
         PlayerCore(const PlayerCore&) = delete;
         PlayerCore& operator=(const PlayerCore&) = delete;
@@ -41,22 +46,34 @@ namespace mp{
         void Resume();
         void Stop(); // 停线程并 join（可重复调用）
 
-        void SetWindow(ANativeWindow* window) { renderer_.SetWindow(window); }
+        void SetWindow(ANativeWindow* window);
         void ReleaseListener(JNIEnv* env) { listener_.Release(env); }
         State state() const { return state_.load(); }
+        void SetGrayscale(bool on) { renderer_->SetGrayscale(on); }//打开灰度滤镜
 
     private:
         void RenderLoop(); // ★ 桌面 main 消费循环的化身（第六章给实现）
         Demuxer demuxer_; // 桌面类，原样
         VideoDecoder decoder_; // 桌面类，原样
-        VideoRenderer renderer_; // 第六章的新类（被动，同桌面 Renderer 设计）
+
+        std::unique_ptr<IVideoRenderer> renderer_;//抽象类，不能直接创建对象
+
+        // PlayerCore 自己持有的窗口引用，防止之后又要让renderer向android申请
+        using OwnedWindow = std::shared_ptr<ANativeWindow>;
+
+        std::mutex window_mu_;
+
+        OwnedWindow core_window_;
+
+
+// 统一的控制事件通知机制
+        ControlPulse control_pulse_;
 
         JavaListener listener_;
         std::thread render_thread_;
         std::atomic<State> state_{State::kIdle};
         std::atomic<bool> stop_requested_{false};
         std::mutex pause_mtx_;
-        std::condition_variable pause_cv_;
         std::atomic<bool> paused_{false};
         int64_t frame_interval_us_ = 33333; // 粗放节奏，Prepare 时按真实帧率算
     };

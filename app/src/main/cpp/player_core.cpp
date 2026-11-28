@@ -5,6 +5,10 @@
 #include <chrono>  // 可中断的帧间隔等待
 #include "core/include/ffmpeg_error.h"
 #include "core/include/log.h"
+#include "video_renderer.h"
+#include "gl/gl_video_renderer.h"
+#include <utility>
+
 namespace mp {
     namespace {
         class ScopedAttach {
@@ -115,6 +119,24 @@ namespace mp {
     }
 
 //=======play_core========
+    PlayerCore::PlayerCore(
+            JavaListener listener,
+            bool use_gl
+    ) : listener_(listener) {
+
+        if (use_gl) {
+
+            renderer_ =
+                    std::make_unique<GlVideoRenderer>();
+
+        } else {
+
+            renderer_ =
+                    std::make_unique<VideoRenderer>();
+
+        }
+    }
+
     PlayerCore::~PlayerCore() {
         Stop();  // 等待所有可能使用 listener_ 的工作线程退出
         if (listener_.obj) {
@@ -126,6 +148,58 @@ namespace mp {
             }
         }
     }
+
+    void PlayerCore::SetWindow(ANativeWindow* window) {
+
+        // 接管 JNI 传来的 acquired 引用
+        OwnedWindow incoming;
+
+        if (window) {
+
+            incoming = OwnedWindow(
+                    window,
+                    [](ANativeWindow* p) {
+                        ANativeWindow_release(p);
+                    }
+            );
+        }//用传进来的window（surface）和释放函数做一个删除器
+
+
+        OwnedWindow old_window;
+        uint64_t ticket = 0;
+
+        {
+            std::lock_guard<std::mutex> lock(window_mu_);
+
+            // 1. 暂时保存旧窗口
+            old_window = std::move(core_window_);
+
+            // 2. PlayerCore 持有新窗口
+            core_window_ = std::move(incoming);
+
+            // 3. 为渲染器获取独立的一份窗口引用
+            if (core_window_) {
+                ANativeWindow_acquire(core_window_.get());
+            }
+            //将传入的 ANativeWindow 底层对象的引用计数（Reference Count）加 1。
+
+            // 4. 发布窗口请求
+            ticket = renderer_->QueueWindow( core_window_.get() );
+            //Renderer 接管新增的引用，并将它放入自己的 WindowRef 中
+        }
+
+        // 5. 唤醒渲染线程
+        control_pulse_.Notify();
+
+
+        // 6. 等待窗口请求完成
+        renderer_->WaitWindowApplied(ticket);
+
+
+        // 7. 释放旧窗口引用
+        old_window.reset();
+    }
+
     bool PlayerCore::Prepare(const std::string& path) {
         if (state_.load() != State::kIdle) return false;
         if (!demuxer_.Open(path)) {
@@ -182,85 +256,172 @@ namespace mp {
     }
 
     void PlayerCore::RenderLoop() {
+
+        using Clock = ControlPulse::Clock;
+
         bool first_frame_rendered = false;
+
         const auto interval = std::chrono::microseconds(
-                frame_interval_us_ > 0 ? frame_interval_us_ : 1);
+                frame_interval_us_ > 0 ? frame_interval_us_ : 1
+        );
+
+        // 空队列轮询间隔
+        const auto poll_interval = std::chrono::milliseconds(5);
+
+        // 1. 初始化渲染器
+        renderer_->OnRenderThreadStart();
+
+        // 下一帧允许播放的时间
+        auto next_frame_time = Clock::now();
 
         while (!stop_requested_.load()) {
-            // wait 的判断与 Pause/Resume/Stop 的状态更新使用同一把锁，
-            // 避免检查 paused_ 与进入等待之间丢失唤醒。
-            {
-                std::unique_lock<std::mutex> lock(pause_mtx_);
-                pause_cv_.wait(lock, [this] {
-                    return !paused_.load() || stop_requested_.load();
-                });
-            }
-            if (stop_requested_.load()) break;
 
-            auto opt = decoder_.frame_queue().pop();
-            if (!opt) {
-                // 可能是自然 EOF、解码失败或 Stop 导致队列关闭。
-                // 暂时不在此处误报 NotifyCompleted；下一步结合终止状态判断。
+            // 2. 记录当前控制事件序号
+            const auto before = control_pulse_.Snapshot();
+
+            // 3. 优先处理窗口切换请求
+            renderer_->ApplyPendingWindow();
+
+            // 4. 检查停止状态
+            if (stop_requested_.load()) {
                 break;
             }
 
-            AVFramePtr frame(*opt); // pop() 返回的裸指针在此交给 RAII 管理
-            if (stop_requested_.load()) break;
-            const bool success = renderer_.RenderFrame(frame.get());
-            if (success && !first_frame_rendered) {
-                first_frame_rendered = true;
-                LOGD("FIRST FRAME RENDERED: %dx%d pts=%lld",
-                     frame->width, frame->height,
-                     static_cast<long long>(frame->pts));
+            // 5. 处理暂停
+            if (paused_.load()) {
+
+                next_frame_time = Clock::now();
+
+                control_pulse_.WaitUntil(
+                        before,
+                        Clock::now() + poll_interval
+                );
+
+                continue;//假如暂停的时候息屏可以直接上去解绑了surface
             }
 
-            // 保留 A2 的粗略帧间隔；与 usleep 不同，Pause/Stop 能唤醒它。
-            std::unique_lock<std::mutex> lock(pause_mtx_);
-            pause_cv_.wait_for(lock, interval, [this] {
-                return paused_.load() || stop_requested_.load();
-            });
+            // 6. 控制视频播放节奏
+            if (Clock::now() < next_frame_time) {
+
+                control_pulse_.WaitUntil(
+                        before,
+                        next_frame_time
+                );
+
+                continue;
+            }
+
+            // 7. 非阻塞式获取视频帧
+            auto opt = decoder_.frame_queue().try_pop();
+
+            if (!opt) {
+
+                // 队列已经彻底结束
+                if (decoder_.frame_queue().ClosedAndEmpty()) {
+                    break;
+                }
+
+                // 暂时没有视频帧
+                control_pulse_.WaitUntil(
+                        before,
+                        Clock::now() + poll_interval
+                );
+
+                continue;
+            }
+
+            // 8. 接管视频帧所有权
+            AVFramePtr frame(*opt);
+
+            if (stop_requested_.load()) {
+                break;
+            }
+
+            // 9. 正式渲染
+            const bool success = renderer_->RenderFrame(frame.get());
+
+
+            // 10. 首帧渲染日志
+            if (success && !first_frame_rendered) {
+
+                first_frame_rendered = true;
+
+                LOGD(
+                        "FIRST FRAME RENDERED: %dx%d pts=%lld",
+                        frame->width,
+                        frame->height,
+                        static_cast<long long>(frame->pts)
+                );
+            }
+
+            // 11. 设置下一帧允许播放的时间
+            next_frame_time = Clock::now() + interval;
         }
+
+        // 12. 在渲染线程退出前释放资源
+        renderer_->OnRenderThreadExit();
+
         LOGD("PlayerCore::RenderLoop exiting");
     }
 
     void PlayerCore::Pause() {
-        if (state_.load() != State::kPlaying) return;
+
+        if (state_.load() != State::kPlaying) {
+            return;
+        }
+
         {
             std::lock_guard<std::mutex> lock(pause_mtx_);
+
             paused_.store(true);
+
             state_.store(State::kPaused);
         }
-        pause_cv_.notify_all();
+
+        control_pulse_.Notify();
     }
 
     void PlayerCore::Resume() {
-        if (state_.load() != State::kPaused) return;
+
+        if (state_.load() != State::kPaused) {
+            return;
+        }
+
         {
             std::lock_guard<std::mutex> lock(pause_mtx_);
+
             paused_.store(false);
+
             state_.store(State::kPlaying);
         }
-        pause_cv_.notify_all();
+
+        control_pulse_.Notify();
     }
 
     void PlayerCore::Stop() {
-        // 先发出取消信号并唤醒暂停线程，再关闭上下游队列。
+
         stop_requested_.store(true);
+
         {
             std::lock_guard<std::mutex> lock(pause_mtx_);
+
             paused_.store(false);
         }
-        pause_cv_.notify_all();
 
-        // VideoDecoder::Stop 会关闭借用的 PacketQueue 和自己的 FrameQueue，
-        // 分别唤醒阻塞的 demux push、decoder pop/push、render pop。
-        // Demuxer 在 Decoder 停止期间必须仍然存活。
+        // 唤醒渲染线程
+        control_pulse_.Notify();
+
+
+        // 停止上游生产线程
         decoder_.Stop();
         demuxer_.Stop();
 
+
+        // 等待渲染线程彻底退出
         if (render_thread_.joinable()) {
             render_thread_.join();
         }
+
         state_.store(State::kStopped);
     }
 
