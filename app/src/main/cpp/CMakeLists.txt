@@ -31,6 +31,9 @@ add_library(player SHARED
         core/source/video_decoder.cpp
         core/source/video_renderer.cpp
         player_core.cpp
+        gl/egl_core.cpp
+        gl/yuv_program.cpp
+        gl/gl_video_renderer.cpp
 )
 
 # NDK r28c / libc++ 19：启用实验性 C++ 标准库功能
@@ -49,6 +52,9 @@ target_include_directories(player PRIVATE
 
 find_library(log-lib log) # Android Logcat
 find_library(android-lib android) # ANativeWindow API
+find_library(egl-lib EGL)
+find_library(glesv2-lib GLESv2)
+
 # 链接 FFmpeg
 target_link_libraries(player PRIVATE
         avformat
@@ -58,4 +64,6 @@ target_link_libraries(player PRIVATE
         avutil
         ${log-lib}
         ${android-lib}
+        ${egl-lib}
+        ${glesv2-lib}
 )

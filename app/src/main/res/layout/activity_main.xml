@@ -20,6 +20,29 @@
         android:gravity="center"
         android:text= "当前状态" />
 
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal">
+
+        <Switch
+            android:id="@+id/glSwitch"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:checked="true"
+            android:text="GPU 渲染" />
+
+        <ToggleButton
+            android:id="@+id/grayToggle"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:textOff="灰度 关"
+            android:textOn="灰度 开" />
+
+    </LinearLayout>
+
     <Button
         android:id="@+id/playButton"
         android:layout_width="match_parent"

@@ -73,6 +73,8 @@ namespace mp{
 
         LOGD("[EglCore] init ok");
 
+        return true;
+
     }
 
     bool EglCore::CreateWindowSurface(ANativeWindow* win) {

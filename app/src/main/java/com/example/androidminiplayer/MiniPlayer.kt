@@ -1,8 +1,9 @@
 package com.example.androidminiplayer
 
+import android.R
 import android.view.Surface
 
-class MiniPlayer(listener: Listener) {
+class MiniPlayer(listener: Listener , useGl: Boolean = true) {
 
     interface Listener {
 
@@ -11,7 +12,7 @@ class MiniPlayer(listener: Listener) {
         fun onError(code: Int, message: String)
     }
 
-    private var handle: Long = nativeCreate(listener)
+    private var handle: Long = nativeCreate(listener,useGl)
 
     fun prepare(path: String): Boolean {
         return handle != 0L && nativePrepare(handle, path)
@@ -33,6 +34,11 @@ class MiniPlayer(listener: Listener) {
             nativeSetSurface(handle, surface)
         }
     }
+    fun setGrayscale(on: Boolean) {
+        if (handle != 0L) {
+            nativeSetGrayscale(handle, on)
+        }
+    }
     fun release() {
         if (handle != 0L) {
             nativeRelease(handle)
@@ -40,12 +46,11 @@ class MiniPlayer(listener: Listener) {
         }
     }
 
-    private external fun nativeCreate(listener: Listener): Long
+    private external fun nativeCreate(listener: Listener , useGl: Boolean): Long
     private external fun nativePrepare(
         handle: Long,
         path: String
     ): Boolean
-
     private external fun nativeStart(handle: Long): Boolean
     private external fun nativePause(handle: Long)
     private external fun nativeResume(handle: Long)
@@ -54,6 +59,10 @@ class MiniPlayer(listener: Listener) {
         handle: Long,
         surface: Surface?
     )
+    private external fun nativeSetGrayscale(
+        handle: Long,
+        on: Boolean
+    )//灰度滤镜
     private external fun nativeRelease(handle: Long)
 
     companion object {

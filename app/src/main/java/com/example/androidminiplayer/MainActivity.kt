@@ -12,6 +12,8 @@ import java.io.File
 import java.io.IOException
 
 import android.content.Intent
+import android.widget.Switch
+import android.widget.ToggleButton
 
 class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
 
@@ -22,6 +24,8 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
     private lateinit var renderView: RenderView
     private lateinit var statusText: TextView
     private lateinit var playButton: Button
+    private lateinit var glSwitch: Switch
+    private lateinit var grayToggle: ToggleButton
 
     private var player: MiniPlayer? = null
 
@@ -37,6 +41,9 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
         renderView = findViewById(R.id.renderView)
         statusText = findViewById(R.id.statusText)
         playButton = findViewById(R.id.playButton)
+        glSwitch = findViewById(R.id.glSwitch)
+        grayToggle = findViewById(R.id.grayToggle)
+        glSwitch.isChecked = true//默认选择GPU后端
 
         findViewById<Button>(
             R.id.playgroundButton
@@ -50,51 +57,89 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
             )
         }
 
-        // ③ 创建 Kotlin 播放器壳
-        val p = MiniPlayer(this)
-
-        player = p
-
-        // ④ 让 RenderView 知道应该控制哪个播放器
-        renderView.player = p
-
-        // Surface 如果已经创建，主动补一次绑定
-        if (renderView.holder.surface.isValid) {
-            p.setSurface(renderView.holder.surface)
-        }
-
         // ⑤ 用户点击播放
         playButton.setOnClickListener {
 
-            val pl = player ?: return@setOnClickListener
-
-            if (prepared) {
-                statusText.text = "当前播放器已经准备完成"
+            // 1. 防止重复创建播放器
+            if (player != null) {
                 return@setOnClickListener
             }
 
+            // 2. 检查 Surface 是否准备完成
             if (!renderView.holder.surface.isValid) {
+
                 statusText.text = "视频窗口尚未准备好"
+
                 return@setOnClickListener
             }
 
+            // 3. 准备测试视频
             val path = try {
+
                 ensureTestVideo(this)
+
             } catch (e: IOException) {
+
                 Log.e(TAG, "复制测试视频失败", e)
+
                 statusText.text = "无法读取 sample.mp4"
+
                 return@setOnClickListener
             }
 
-            statusText.text = "preparing..."
+            // 4. 获取用户选择的渲染后端
+            val useGl = glSwitch.isChecked
+
+            // 5. 创建播放器
+            val p = MiniPlayer(this, useGl)
+
+            player = p
+
+            // 6. 让 RenderView 管理 Surface 事件
+            renderView.player = p
+
+            // 7. 绑定当前已经存在的 Surface
+            p.setSurface(renderView.holder.surface)
+
+            // 8. 同步当前灰度滤镜状态
+            p.setGrayscale(grayToggle.isChecked)
+
+            // 9. 禁止播放过程中切换后端
+            glSwitch.isEnabled = false
+
+            grayToggle.isEnabled = useGl
 
             playButton.isEnabled = false
 
-            if (!pl.prepare(path)) {
+            val backend = if (useGl) "GPU" else "CPU"
+
+            statusText.text = "$backend preparing..."
+
+            // 10. 准备解封装器与解码器
+            if (!p.prepare(path)) {
+
                 statusText.text = "prepare failed"
+
+                renderView.player = null
+
+                p.release()
+
+                player = null
+
+                prepared = false
+
+                glSwitch.isEnabled = true
+
+                grayToggle.isEnabled = true
+
                 playButton.isEnabled = true
             }
         }
+
+        grayToggle.setOnCheckedChangeListener { _, on ->
+            player?.setGrayscale(on)
+        }
+
     }
 
     // FFmpeg 初始化完成后的回调

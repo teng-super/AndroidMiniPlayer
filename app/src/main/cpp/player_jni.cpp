@@ -43,11 +43,12 @@ namespace {
     mp::PlayerCore* ToCore(jlong handle) {
         return reinterpret_cast<mp::PlayerCore*>(handle);
     }
-    jlong NativeCreate(JNIEnv* env,jobject /*thiz*/,jobject jlistener) {
-        if (!jlistener) {
-            LOGE("NativeCreate: listener is null");
-            return 0;
-        }
+    jlong NativeCreate(
+            JNIEnv* env,
+            jobject /*thiz*/,
+            jobject jlistener,
+            jboolean use_gl
+    ){
 
         // ① 获取 Listener 对象的运行时类
         jclass cls = env->GetObjectClass(jlistener);
@@ -97,7 +98,7 @@ namespace {
         listener.on_error = onError;
 
         // ⑤ 创建真正的播放器核心
-        auto* core = new mp::PlayerCore(listener);
+        auto* core = new mp::PlayerCore(listener , use_gl == JNI_TRUE);
 
         // ⑥ 返回 native handle
         return reinterpret_cast<jlong>(core);
@@ -167,6 +168,21 @@ namespace {
         core->SetWindow(window);
     }
 
+void NativeSetGrayscale(
+        JNIEnv* env,
+        jobject thiz,
+        jlong handle,
+        jboolean on
+) {
+
+    auto* core = ToCore(handle);
+
+    if (core) {
+
+        core->SetGrayscale(on == JNI_TRUE);
+    }
+}
+
     void NativeRelease(JNIEnv* env,jobject,jlong handle) {
         auto* core = ToCore(handle);
 
@@ -189,7 +205,7 @@ namespace {
     const JNINativeMethod kMethods[] = {
             {
                     "nativeCreate",
-                    "(Lcom/example/androidminiplayer/MiniPlayer$Listener;)J",
+                    "(Lcom/example/androidminiplayer/MiniPlayer$Listener;Z)J",
                     (void*)NativeCreate
             },
             {
@@ -221,6 +237,11 @@ namespace {
                     "nativeSetSurface",
                     "(JLandroid/view/Surface;)V",
                     (void*)NativeSetSurface
+            },
+            {
+                    "nativeSetGrayscale",
+                    "(JZ)V",
+                    (void*)NativeSetGrayscale
             },
             {
                     "nativeRelease",
