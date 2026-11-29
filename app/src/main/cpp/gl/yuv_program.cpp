@@ -322,20 +322,14 @@ namespace mp {
 
         is_nv12_ = nv12;
 
-        program_ = Build(
-                kVertexSrc,
-                is_nv12_ ? kFragmentNV12 : kFragmentSrc
-        );
-
-        if (!program_) {
-            return false;
-        }
-
         // =====================================
         // 1. 创建 Program
         // =====================================
 
-        program_ = Build(kVertexSrc, kFragmentSrc);
+        program_ = Build(
+                kVertexSrc,
+                is_nv12_ ? kFragmentNV12 : kFragmentSrc
+        );
 
         if (!program_) {
             return false;
@@ -415,9 +409,9 @@ namespace mp {
         // 4. 创建三张纹理
         // =====================================
 
-        glGenTextures(3, tex_);
+        glGenTextures(PlaneCount(), tex_);
 
-        if (!tex_[0] || !tex_[1] || !tex_[2]) {
+            if (!tex_[0] || !tex_[1] || (!is_nv12_ && !tex_[2])) {
 
             LOGE("glGenTextures failed");
 
@@ -433,9 +427,9 @@ namespace mp {
 
         glActiveTexture(GL_TEXTURE0);
 
-        for (GLuint t : tex_) {
+        for (int i = 0; i < PlaneCount(); ++i) {
 
-            glBindTexture(GL_TEXTURE_2D, t);
+            glBindTexture(GL_TEXTURE_2D, tex_[i]);
 
             // 缩小时的采样方式
             glTexParameteri(
@@ -678,7 +672,7 @@ namespace mp {
                     0,                // 6. border: 纹理边框大小，OpenGL ES 规范要求必须填 0
                     PlaneFormat(i),           // 7. format: CPU 内存中源像素数据的格式（通常与 internalformat 一致）
                     GL_UNSIGNED_BYTE, // 8. type: 每个通道的数据类型，GL_UNSIGNED_BYTE 表示无符号 8-bit 字节(0~255)
-                    nullptr           // 9. pixels: 像素数据内存指针；传 nullptr 表示仅在 GPU 显存开辟空间而不立刻上传数据
+                    f->data[i]           // 9. pixels: 像素数据内存指针；传 nullptr 表示仅在 GPU 显存开辟空间而不立刻上传数据
             );
         }
 
