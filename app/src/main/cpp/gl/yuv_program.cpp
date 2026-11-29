@@ -102,6 +102,60 @@ namespace mp {
 
     )";
 
+        const char* kFragmentNV12 = R"(
+            precision mediump float;
+
+            varying mediump vec2 v_texcoord;
+
+            uniform sampler2D u_tex_y;
+            uniform sampler2D u_tex_uv;
+
+            uniform float u_xscale_y;
+            uniform float u_xscale_uv;
+
+            uniform vec2 u_xmax;
+            uniform mat3 u_csc;
+            uniform int u_filter;
+
+            void main() {
+
+                vec2 coordY = vec2(
+                    v_texcoord.x * u_xscale_y,
+                    v_texcoord.y
+                );
+
+                vec2 coordUV = vec2(
+                    v_texcoord.x * u_xscale_uv,
+                    v_texcoord.y
+                );
+
+                coordY.x = min(coordY.x, u_xmax.x);
+                coordUV.x = min(coordUV.x, u_xmax.y);
+
+                float y = texture2D(u_tex_y, coordY).r;
+
+                vec2 uv = texture2D(u_tex_uv, coordUV).ra;//主要是这句
+
+                y = 1.1643 * (y - 0.0627);
+
+                uv = uv - 0.5;
+
+                vec3 rgb = u_csc * vec3(y, uv.x, uv.y);
+
+                if (u_filter == 1) {
+                    rgb = vec3(
+                        dot(rgb, vec3(0.299, 0.587, 0.114))
+                    );
+                }
+
+                gl_FragColor = vec4(
+                    clamp(rgb, 0.0, 1.0),
+                    1.0
+                );
+            }
+
+)";
+
 
         // 四个矩形顶点的位置
         const GLfloat kQuadPos[] = {
@@ -258,13 +312,24 @@ namespace mp {
         return prog;
     }
 
-    bool YuvProgram::Init() {
+    bool YuvProgram::Init(bool nv12) {
 
-        // 防止重复初始化
-        if (ready()) {
+        if (ready() && is_nv12_ == nv12) {
             return true;
         }
 
+        Release();
+
+        is_nv12_ = nv12;
+
+        program_ = Build(
+                kVertexSrc,
+                is_nv12_ ? kFragmentNV12 : kFragmentSrc
+        );
+
+        if (!program_) {
+            return false;
+        }
 
         // =====================================
         // 1. 创建 Program
@@ -294,10 +359,19 @@ namespace mp {
         // 3. 查询所有 Uniform Location
         // =====================================
 
-        // 三个纹理采样器
-        loc_tex_[0] = glGetUniformLocation(program_, "u_tex_y");
-        loc_tex_[1] = glGetUniformLocation(program_, "u_tex_u");
-        loc_tex_[2] = glGetUniformLocation(program_, "u_tex_v");
+        // 三个纹理采样器，分学科用三目运算符来具体判断
+        loc_tex_[0] = glGetUniformLocation(
+                program_, "u_tex_y"
+        );
+
+        loc_tex_[1] = glGetUniformLocation(
+                program_,
+                is_nv12_ ? "u_tex_uv" : "u_tex_u"
+        );
+
+        loc_tex_[2] = is_nv12_
+                ? -1
+                : glGetUniformLocation(program_, "u_tex_v");
 
         // linesize 裁剪因子
         loc_xscale_y_ = glGetUniformLocation(program_, "u_xscale_y");
@@ -321,7 +395,7 @@ namespace mp {
                 loc_tc_ < 0 ||
                 loc_tex_[0] < 0 ||
                 loc_tex_[1] < 0 ||
-                loc_tex_[2] < 0 ||
+                (!is_nv12_ && loc_tex_[2] < 0) ||//只有用yuv420p时候才会用到这两行
                 loc_xscale_y_ < 0 ||
                 loc_xscale_uv_ < 0 ||
                 loc_xmax_ < 0 ||
@@ -413,125 +487,129 @@ namespace mp {
 
     bool YuvProgram::EnsureTextures(const AVFrame* f) {
 
-        // 1. 检查视频帧是否符合当前渲染器的要求
-        // 当前教学版本仅支持偶数宽高的 8-bit YUV420P
-
+        // 1. 检查视频帧的合法性
         if (!ready() ||
                 !f ||
-                f->format != AV_PIX_FMT_YUV420P ||
+                f->format != (is_nv12_
+                        ? AV_PIX_FMT_NV12
+                        : AV_PIX_FMT_YUV420P) ||
                 f->width <= 0 ||
                 f->height <= 0 ||
                 f->width % 2 != 0 ||
                 f->height % 2 != 0) {
 
             LOGE("Unsupported video frame");
-
             return false;
         }
 
-        // 检查三个平面的数据和行跨度
-        for (int i = 0; i < 3; ++i) {
+        // 2. 检查每个平面的数据和行跨度
+        for (int i = 0; i < PlaneCount(); ++i) {
 
-            int width = (i == 0)
+            int min_bytes = (i == 0 || is_nv12_)
                     ? f->width
                     : f->width / 2;
 
-            if (!f->data[i] || f->linesize[i] < width) {
+            if (!f->data[i] ||
+                    f->linesize[i] < min_bytes) {
 
                 LOGE("Invalid YUV plane");
-
                 return false;
             }
         }
 
-        // 当前 Shader 中 U、V 共用一个裁剪因子，
-        // 因此暂时要求它们的行跨度相同。
-        if (f->linesize[1] != f->linesize[2]) {
-            LOGE("Different UV strides are unsupported");
+        // NV12 的 UV 数据必须能够组成完整的 UV 对
+        if (is_nv12_ && f->linesize[1] % 2 != 0) {
+            LOGE("Invalid NV12 UV stride");
             return false;
         }
 
+        // YUV420P 的 U、V 共用采样裁剪比例
+        if (!is_nv12_ &&
+                f->linesize[1] != f->linesize[2]) {
 
-        // 2. 检查已有纹理是否可以复用
+            LOGE("Different UV strides");
+            return false;
+        }
 
-        if (tex_w_[0] == f->linesize[0] &&
-                tex_w_[1] == f->linesize[1] &&
-                tex_w_[2] == f->linesize[2] &&
-                tex_h_ == f->height) {
+        // 3. 判断已有纹理能否复用
+        bool reusable = tex_h_ == f->height;
 
+        for (int i = 0; i < PlaneCount(); ++i) {
+
+            if (tex_w_[i] != PlaneWidth(f, i)) {
+                reusable = false;
+            }
+        }
+
+        if (reusable) {
             return true;
         }
 
-
-        // 3. 检查纹理尺寸是否超过 GPU 支持的上限
-
+        // 4. 检查 GPU 支持的最大纹理尺寸
         GLint max_size = 0;
 
         glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_size);
 
-        if (f->linesize[0] > max_size ||
-                f->linesize[1] > max_size ||
-                f->linesize[2] > max_size ||
-                f->height > max_size) {
-
-            LOGE("Texture size exceeds GPU limit");
-
+        if (f->height > max_size) {
+            LOGE("Texture height exceeds GPU limit");
             return false;
         }
 
+        for (int i = 0; i < PlaneCount(); ++i) {
 
-        // 4. 设置像素上传的行对齐规则
+            if (PlaneWidth(f, i) > max_size) {
+                LOGE("Texture width exceeds GPU limit");
+                return false;
+            }
+        }
 
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        // 5. 设置像素上传规则
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);//1字节对齐
 
         glActiveTexture(GL_TEXTURE0);
 
-
-        // 5. 分别分配三张纹理的存储空间
-        // 先使旧缓存失效，防止分配失败后误认为可复用
-
+        // 使旧缓存失效
         tex_h_ = 0;
 
-        for (int i = 0; i < 3; ++i) {
+        // 6. 分配纹理存储空间
+        for (int i = 0; i < PlaneCount(); ++i) {
 
             int height = (i == 0)
                     ? f->height
                     : f->height / 2;
 
+            GLenum format = PlaneFormat(i);
+
             glBindTexture(GL_TEXTURE_2D, tex_[i]);
 
             glTexImage2D(
                     GL_TEXTURE_2D,
-                    0,                      // mipmap 层级
-                    GL_LUMINANCE,           // 内部格式
-                    f->linesize[i],         // 纹理宽度
-                    height,                 // 纹理高度
-                    0,                      // border
-                    GL_LUMINANCE,           // 像素格式
-                    GL_UNSIGNED_BYTE,       // 数据类型
-                    nullptr                 // 暂时不上传数据
+                    0,
+                    format,
+                    PlaneWidth(f, i),
+                    height,
+                    0,
+                    format,
+                    GL_UNSIGNED_BYTE,
+                    nullptr
             );
         }
 
         glBindTexture(GL_TEXTURE_2D, 0);
 
-
-        // 6. 检查是否分配成功
-
+        // 7. 检查分配结果
         GLenum error = glGetError();
 
         if (error != GL_NO_ERROR) {
 
             LOGE("Texture allocation failed: 0x%x", error);
-
             return false;
         }
 
+        // 8. 更新纹理尺寸缓存
+        for (int i = 0; i < PlaneCount(); ++i) {
 
-        // 7. 成功后更新尺寸缓存
-
-        for (int i = 0; i < 3; ++i) {
-            tex_w_[i] = f->linesize[i];
+            tex_w_[i] = PlaneWidth(f, i);
         }
 
         tex_h_ = f->height;
@@ -543,7 +621,7 @@ namespace mp {
 
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);//从 CPU 内存读取像素数据时，按照 1 字节对齐规则计算每一行的起始位置。
 
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < PlaneCount(); ++i) {
 
             int height = (i == 0)
                     ? f->height
@@ -591,16 +669,16 @@ namespace mp {
             glBindTexture(GL_TEXTURE_2D, tex_[i]);
 
             // 3. 更新纹理中的像素数据
-            glTexSubImage2D(
-                    GL_TEXTURE_2D,
-                    0,
-                    0,                     // xoffset
-                    0,                     // yoffset
-                    f->linesize[i],
-                    height,
-                    GL_LUMINANCE,
-                    GL_UNSIGNED_BYTE,
-                    f->data[i]
+            glTexImage2D(
+                    GL_TEXTURE_2D,    // 1. target: 纹理类型，GL_TEXTURE_2D 表示二维纹理
+                    0,                // 2. level: Mipmap（多级渐远纹理）层级，0 表示基础最高分辨率层
+                    0,           // 3. internalformat: GPU 显存内部存储的像素格式（如 GL_LUMINANCE）
+                    PlaneWidth(f, i), // 4. width: 纹理的宽度（像素数）
+                    height,           // 5. height: 纹理的高度（像素数）
+                    0,                // 6. border: 纹理边框大小，OpenGL ES 规范要求必须填 0
+                    PlaneFormat(i),           // 7. format: CPU 内存中源像素数据的格式（通常与 internalformat 一致）
+                    GL_UNSIGNED_BYTE, // 8. type: 每个通道的数据类型，GL_UNSIGNED_BYTE 表示无符号 8-bit 字节(0~255)
+                    nullptr           // 9. pixels: 像素数据内存指针；传 nullptr 表示仅在 GPU 显存开辟空间而不立刻上传数据
             );
         }
 
@@ -622,9 +700,23 @@ namespace mp {
             int view_h
     ) {
 
-        if (!ready() || !f ||
-                view_w <= 0 || view_h <= 0) {
+        if (!f || view_w <= 0 || view_h <= 0) {
+            return false;
+        }
 
+    // 检查是否支持当前像素格式
+        if (f->format != AV_PIX_FMT_YUV420P &&
+                f->format != AV_PIX_FMT_NV12) {
+
+            LOGE("Unsupported pixel format");
+            return false;
+        }
+
+    // 判断当前帧是否为 NV12
+        bool nv12 = f->format == AV_PIX_FMT_NV12;
+
+    // 选择或者复用对应的 Program
+        if (!Init(nv12)) {
             return false;
         }
 
@@ -681,7 +773,7 @@ namespace mp {
 
         float xscale_uv =
                 static_cast<float>(f->width / 2)
-                        / f->linesize[1];
+                        / PlaneWidth(f, 1);;
 
         glUniform1f(loc_xscale_y_, xscale_y);
 
@@ -692,7 +784,7 @@ namespace mp {
                 (f->width - 0.5f) / f->linesize[0];
 
         float xmax_uv =
-                (f->width / 2 - 0.5f) / f->linesize[1];
+                (f->width / 2 - 0.5f) / PlaneWidth(f, 1);
 
         glUniform2f(loc_xmax_, xmax_y, xmax_uv);
         //解决边缘线性插值时候的模糊
@@ -739,7 +831,9 @@ namespace mp {
         // 设置三个采样器对应的纹理单元
         glUniform1i(loc_tex_[0], 0);
         glUniform1i(loc_tex_[1], 1);
-        glUniform1i(loc_tex_[2], 2);
+        if (!is_nv12_) {
+            glUniform1i(loc_tex_[2], 2);
+        }
 
         // 确保使用 CPU 侧的顶点数组，
         // 而不是将指针解释成 VBO 中的偏移量。

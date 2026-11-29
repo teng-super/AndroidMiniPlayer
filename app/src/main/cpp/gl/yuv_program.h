@@ -26,7 +26,7 @@ namespace mp {
         YuvProgram& operator=(const YuvProgram&) = delete;
 
         // 初始化 Shader、Program、纹理对象
-        bool Init();
+        bool Init(bool nv12 = false);
 
         // 释放 GL 资源
         void Release();
@@ -111,7 +111,26 @@ namespace mp {
         GLint loc_scale_ = -1;
 
         // Y、UV 纹理最右侧有效采样坐标的位置
-        GLint loc_xmax_ = -1;
+        GLint loc_xmax_ = -1
+                ;
+        //====nv12相关
+        bool is_nv12_ = false;
+
+        int PlaneCount() const {
+            return is_nv12_ ? 2 : 3;
+        }
+
+        GLenum PlaneFormat(int i) const {
+            return is_nv12_ && i == 1
+                    ? GL_LUMINANCE_ALPHA
+                    : GL_LUMINANCE;
+        }
+
+        int PlaneWidth(const AVFrame* f, int i) const {
+            return is_nv12_ && i == 1
+                    ? f->linesize[i] / 2
+                    : f->linesize[i];
+        }
 
     };
 
