@@ -663,7 +663,7 @@ namespace mp {
             glBindTexture(GL_TEXTURE_2D, tex_[i]);
 
             // 3. 更新纹理中的像素数据
-            glTexImage2D(
+            glTexSubImage2D(
                     GL_TEXTURE_2D,    // 1. target: 纹理类型，GL_TEXTURE_2D 表示二维纹理
                     0,                // 2. level: Mipmap（多级渐远纹理）层级，0 表示基础最高分辨率层
                     0,           // 3. internalformat: GPU 显存内部存储的像素格式（如 GL_LUMINANCE）
