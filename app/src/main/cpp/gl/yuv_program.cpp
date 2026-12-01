@@ -665,14 +665,14 @@ namespace mp {
             // 3. 更新纹理中的像素数据
             glTexSubImage2D(
                     GL_TEXTURE_2D,    // 1. target: 纹理类型，GL_TEXTURE_2D 表示二维纹理
-                    0,                // 2. level: Mipmap（多级渐远纹理）层级，0 表示基础最高分辨率层
-                    0,           // 3. internalformat: GPU 显存内部存储的像素格式（如 GL_LUMINANCE）
-                    PlaneWidth(f, i), // 4. width: 纹理的宽度（像素数）
-                    height,           // 5. height: 纹理的高度（像素数）
-                    0,                // 6. border: 纹理边框大小，OpenGL ES 规范要求必须填 0
-                    PlaneFormat(i),           // 7. format: CPU 内存中源像素数据的格式（通常与 internalformat 一致）
-                    GL_UNSIGNED_BYTE, // 8. type: 每个通道的数据类型，GL_UNSIGNED_BYTE 表示无符号 8-bit 字节(0~255)
-                    f->data[i]           // 9. pixels: 像素数据内存指针；传 nullptr 表示仅在 GPU 显存开辟空间而不立刻上传数据
+                    0,                // 2. level: Mipmap 层级，0 表示基础最高分辨率层
+                    0,                // 3. xoffset: 更新区域在纹理内的 X 轴像素偏移量（从第 0 列开始）
+                    0,                // 4. yoffset: 更新区域在纹理内的 Y 轴像素偏移量（从第 0 行开始）
+                    PlaneWidth(f, i), // 5. width: 要更新的纹理区域宽度（像素数）
+                    height,           // 6. height: 要更新的纹理区域高度（像素数）
+                    PlaneFormat(i),   // 7. format: CPU 内存中当前平面的像素数据格式（GL_LUMINANCE 或 GL_LUMINANCE_ALPHA）
+                    GL_UNSIGNED_BYTE, // 8. type: 每个像素通道的数据类型，GL_UNSIGNED_BYTE 表示 8-bit 字节 (0~255)
+                    f->data[i]        // 9. pixels: 指向当前 Y/UV 平面 CPU 内存数据起始位置的指针
             );
         }
 
