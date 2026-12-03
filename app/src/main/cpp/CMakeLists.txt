@@ -30,6 +30,9 @@ add_library(player SHARED
         core/source/demuxer.cpp
         core/source/video_decoder.cpp
         core/source/video_renderer.cpp
+        core/source/audio_decoder.cpp
+        core/source/bounded_pcm_buffer.cpp
+        core/source/audio_resampler.cpp
         player_core.cpp
         gl/egl_core.cpp
         gl/yuv_program.cpp

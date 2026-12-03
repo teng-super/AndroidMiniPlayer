@@ -7,10 +7,21 @@
 namespace mp {
 
     Demuxer::~Demuxer() {
+
         Stop();
-        video_packet_queue_.Clear([](AVPacket* pkt) {
-            av_packet_free(&pkt);
-        });
+
+        video_packet_queue_.Clear(
+                [](AVPacket* pkt) {
+                    av_packet_free(&pkt);
+                }
+        );
+
+        audio_packet_queue_.Clear(
+                [](AVPacket* pkt) {
+                    av_packet_free(&pkt);
+                }
+        );
+
     }
 
     bool Demuxer::Open(const std::string& path) {
@@ -18,6 +29,9 @@ namespace mp {
             LOGE("Demuxer already opened");
             return false;
         }
+
+        video_stream_idx_ = -1;
+        audio_stream_idx_ = -1;
 
         AVFormatContext* raw = nullptr;
 
@@ -56,8 +70,11 @@ namespace mp {
 
             if (stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
                 video_stream_idx_ = static_cast<int>(i);
-                break;
             }
+            if (stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+                audio_stream_idx_ = static_cast<int>(i);
+            }
+
         }
 
         if (video_stream_idx_ < 0) {
@@ -66,34 +83,118 @@ namespace mp {
             return false;
         }
 
+        // 当前播放器仍然要求存在视频流
+        if (!has_video()) {
+
+            LOGE("No video stream found");
+
+            fmt_ctx_.reset();
+
+            audio_stream_idx_ = -1;
+
+            return false;
+        }
+
+        if (!has_audio()) {
+            LOGD("No audio stream, video-only mode");
+        }
+
         LOGD(
-                "Demuxer opened: video stream index=%d",
-                video_stream_idx_
+                "Demuxer opened: video=%d audio=%d",
+                video_stream_idx_,
+                audio_stream_idx_
         );
+
+        if (has_audio()) {
+
+            auto* par = audio_codecpar();
+
+            LOGD(
+                    "Audio stream: codec=%s rate=%d channels=%d",
+                    avcodec_get_name(par->codec_id),
+                    par->sample_rate,
+                    par->ch_layout.nb_channels
+            );
+        }
 
         return true;
     }
 
-    bool Demuxer::Start() {
-        if (!fmt_ctx_ || !has_video() || video_packet_queue_.Closed()) {
-            LOGE("Demuxer not prepared or packet queue already closed");
+    AVCodecParameters* Demuxer::audio_codecpar() const {
+
+        if (!fmt_ctx_ || !has_audio()) {
+            return nullptr;
+        }
+
+        return fmt_ctx_->streams[audio_stream_idx_]->codecpar;
+    }
+
+    bool Demuxer::Start(bool route_audio) {
+        if (
+                !fmt_ctx_ ||!has_video() ||
+                video_packet_queue_.Closed() ||
+                 audio_packet_queue_.Closed()) {
+
+            LOGE("Demuxer not prepared or queues closed");
+
             return false;
         }
+
         if (thread_.joinable()) {
             LOGE("Demuxer already started");
             return false;
         }
-        thread_ = std::jthread([this](std::stop_token st) {
-            Run(st);
-        });
+
+        // 没有音轨时，不启用音频分流
+        route_audio = route_audio && has_audio();
+
+        end_reason_.store(EndReason::kRunning);
+
+        try {
+
+            thread_ = std::jthread(
+                    [this, route_audio](std::stop_token st) {
+
+                        Run(st, route_audio);
+
+                    }
+            );
+
+        } catch (...) {
+
+            end_reason_.store(EndReason::kFailed);
+
+            video_packet_queue_.Close();
+            audio_packet_queue_.Close();
+
+            LOGE("Failed to create Demuxer thread");
+
+            return false;
+        }
         return true;
     }
 
-    void Demuxer::Run(std::stop_token st) {
+    AVRational Demuxer::audio_time_base() const {
+
+        if (!fmt_ctx_ || !has_audio()) {
+            return AVRational{0, 1};
+        }
+
+        return fmt_ctx_->streams[audio_stream_idx_]->time_base;
+    }
+
+    void Demuxer::Run(std::stop_token st , bool route_audio) {
+
+        EndReason reason = EndReason::kStopped;
+
+        long long video_packets = 0;
+        long long audio_packets = 0;
 
         while (!st.stop_requested()) {
 
-            AVPacket* pkt = av_packet_alloc();
+            // 1. 创建 Packet，由智能指针管理
+
+            auto pkt = MakePacket();
 
             if (!pkt) {
                 LOGE("av_packet_alloc failed");
@@ -102,52 +203,91 @@ namespace mp {
 
             int ret = av_read_frame(
                     fmt_ctx_.get(),
-                    pkt
+                    pkt.get()
             );
 
             if (ret < 0) {
 
-                av_packet_free(&pkt);
+                if (st.stop_requested()) {
 
-                if (ret == AVERROR_EOF) {
+                    reason = EndReason::kStopped;
+
+                } else if (ret == AVERROR_EOF) {
+
                     LOGD("Demuxer reached EOF");
+
+                    reason = EndReason::kEof;
+
                 } else {
+
                     LOGE("av_read_frame failed: %d", ret);
+
+                    reason = EndReason::kFailed;
                 }
 
                 break;
+
             }
 
-            // 当前 A2 只保留视频包
-            if (pkt->stream_index != video_stream_idx_) {
+            // 3. 视频包
 
-                av_packet_free(&pkt);
-                continue;
+            if (pkt->stream_index == video_stream_idx_) {
+
+                if (!video_packet_queue_.push(pkt.get())) {
+                    break;
+                }
+
+                pkt.release();
+
+                ++video_packets;
             }
 
-            // 放入视频队列
-            if (!video_packet_queue_.push(pkt)) {
+                // 4. 音频包
 
-                av_packet_free(&pkt);
-                break;
+            else if (pkt->stream_index == audio_stream_idx_) {
+
+                ++audio_packets;
+
+                if (route_audio) {
+
+                    if (!audio_packet_queue_.push(pkt.get())) {
+                        break;
+                    }
+
+                    pkt.release();
+                }
             }
+
+            // 先发布结束原因，再通知下游队列关闭
+
+            end_reason_.store(reason);
+
+            video_packet_queue_.Close();
+            audio_packet_queue_.Close();
+
+            LOGD(
+                    "Demuxer exiting: video=%lld audio=%lld route_audio=%d reason=%d",
+                    video_packets,
+                    audio_packets,
+                    static_cast<int>(route_audio),
+                    static_cast<int>(reason)
+            );
         }
 
-        video_packet_queue_.Close();
-
-        LOGD("Demuxer thread exiting");
     }
+        void Demuxer::Stop() {
 
-    void Demuxer::Stop() {
+            thread_.request_stop();
 
-        thread_.request_stop();
+            video_packet_queue_.Close();
 
-        video_packet_queue_.Close();
+            audio_packet_queue_.Close();
 
-        if (thread_.joinable()) {
-            thread_.join();
+            if (thread_.joinable()) {
+
+                thread_.join();
+            }
         }
-    }
 
     AVCodecParameters* Demuxer::video_codecpar() const {
 
