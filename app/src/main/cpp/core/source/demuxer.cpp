@@ -198,6 +198,7 @@ namespace mp {
 
             if (!pkt) {
                 LOGE("av_packet_alloc failed");
+                reason = EndReason::kFailed;
                 break;
             }
 
@@ -257,6 +258,7 @@ namespace mp {
                     pkt.release();
                 }
             }
+        }
 
             // 先发布结束原因，再通知下游队列关闭
 
@@ -272,7 +274,6 @@ namespace mp {
                     static_cast<int>(route_audio),
                     static_cast<int>(reason)
             );
-        }
 
     }
         void Demuxer::Stop() {
