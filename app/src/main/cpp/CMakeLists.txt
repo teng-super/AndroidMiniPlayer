@@ -33,6 +33,7 @@ add_library(player SHARED
         core/source/audio_decoder.cpp
         core/source/bounded_pcm_buffer.cpp
         core/source/audio_resampler.cpp
+        core/audio/source/audio_pipeline.cpp
         player_core.cpp
         gl/egl_core.cpp
         gl/yuv_program.cpp
@@ -51,6 +52,9 @@ target_link_options(player PRIVATE
 target_include_directories(player PRIVATE
         "${FFMPEG_ROOT}/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/core/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/core/audio/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/audio"
+
 )
 
 find_library(log-lib log) # Android Logcat
