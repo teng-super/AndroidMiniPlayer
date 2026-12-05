@@ -28,7 +28,12 @@ namespace mp {
         }
 
         // 1. 查找解码器
+        LOGE("TEST-A4: FFmpeg config = %s",
+                avcodec_configuration());
 
+        LOGE("TEST-A4: AAC supported = %s",
+                avcodec_find_decoder(AV_CODEC_ID_AAC)
+                        ? "YES" : "NO");
         const AVCodec* codec =
                 avcodec_find_decoder(codecpar->codec_id);
 

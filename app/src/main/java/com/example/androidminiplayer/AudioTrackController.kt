@@ -3,8 +3,13 @@ package com.example.androidminiplayer
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import java.nio.ByteBuffer
 
-class AudioTrackController {
+class AudioTrackController (
+    private val pull: (ByteBuffer, Int) -> Int,
+    private val reportPlayed: (Long) -> Unit,
+    private val reportFailure: (Throwable) -> Unit
+){
 
     companion object {
 
@@ -14,6 +19,30 @@ class AudioTrackController {
 
         const val BYTES_PER_FRAME = 4
     }
+    private val bufferBytes = 4096
+
+    private val buffer =
+        ByteBuffer.allocateDirect(bufferBytes)
+
+    private val track = createTrack()
+
+    @Volatile
+    private var running = false
+
+    private var writerThread: Thread? = null
+
+    // 播放头回绕处理
+    private var lastHead = 0L
+
+    private var headHigh = 0L
+
+    private val gate = java.lang.Object()
+
+    private var paused = false
+
+    private var started = false
+
+    private var released = false
 
     private fun createTrack(): AudioTrack {
 
@@ -73,6 +102,206 @@ class AudioTrackController {
             error("AudioTrack initialization failed")
         }
 
-        return track
+        return track // AudioTrack 是 Android SDK (android.media) 提供的音频输出 API
+        // 作用是将 PCM 原始音频数据推送到系统声卡进行硬件播放
+        //提供 playbackHeadPosition 查询，用于报告已播放的采样帧数，方便后续实现音画同步（AV Sync）。
     }
+
+    private fun readPlayedFrames(): Long {
+
+        val head =
+            track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+
+        if (head < lastHead) {
+            headHigh += (1L shl 32)
+        }
+
+        lastHead = head
+
+        return headHigh + head
+    }
+
+
+    private fun writerLoop() {
+
+        // 初始没有等待写入的数据
+        buffer.clear()
+        buffer.limit(0)
+
+        while (running) {
+
+            synchronized(gate) {
+
+                // 暂停期间进入等待
+                while (running && paused) {
+                    gate.wait()
+                }
+
+                // 收到停止请求
+                if (!running) {
+                    return
+                }
+            }
+                // 1. 上一批数据全部写完后，才能拉取新数据
+                if (!buffer.hasRemaining()) {
+
+                    buffer.clear()
+
+                    val n = pull(buffer, bufferBytes)
+
+                    check(
+                        n >= 0 &&
+                                n <= bufferBytes &&
+                                n % BYTES_PER_FRAME == 0
+                    ) {
+                        "Invalid PCM pull result: $n"
+                    }
+
+                    buffer.position(0)
+                    buffer.limit(n)
+                }
+
+                // 2. 非阻塞写入 AudioTrack//这个是android上层的track，顶层，以及要播放了
+                var written = 0
+
+                if (buffer.hasRemaining()) {
+
+                    written = track.write(
+                        buffer,
+                        buffer.remaining(),
+                        AudioTrack.WRITE_NON_BLOCKING
+                    )
+
+                    check(written >= 0) {
+                        "AudioTrack write failed: $written"
+                    }
+                }
+
+                // 3. 上报设备播放进度
+                reportPlayed(readPlayedFrames())
+
+                // 4. 暂时没有进展，避免 CPU 空转
+                if (written == 0) {
+                    Thread.sleep(5)
+                }
+            }
+
+    }
+
+    fun start() {
+
+        synchronized(gate) {//这个是上互斥锁的意思，里面的是kotlin特有的条件变量
+
+            check(!released)
+            check(!started)
+
+            track.play()
+
+            running = true
+            paused = false
+
+            val worker = Thread({
+
+                try {
+                    writerLoop()
+                } catch (e: Exception) {
+
+                    synchronized(gate) {
+                        running = false
+                        gate.notifyAll()
+                    }
+
+                    reportFailure(e)
+                }
+
+            }, "AudioTrackWriter")
+
+            writerThread = worker
+
+            try {
+                worker.start()
+                started = true
+            } catch (e: Exception) {
+                running = false
+                writerThread = null
+                track.pause()
+                throw e
+            }
+        }
+    }
+
+        fun pause() {
+
+            synchronized(gate) {
+
+                if (!running || paused) {
+                    return
+                }
+
+                track.pause()
+
+                paused = true
+            }
+        }
+
+        fun resume() {
+            synchronized(gate) {
+
+                if (!running || !paused) {
+                    return
+                }
+
+                track.play()
+
+                paused = false
+
+                gate.notifyAll()
+            }
+        }
+
+        fun quiesce() {
+
+            val worker = synchronized(gate) {
+                writerThread
+            }
+
+            check(worker !== Thread.currentThread())
+
+            try {
+
+                synchronized(gate) {
+
+                    running = false
+
+                    gate.notifyAll()
+
+                    if (started) {
+                        track.pause()
+                    }
+                }
+
+            } finally {
+
+                // 必须在锁外等待线程退出
+                worker?.join()
+            }
+
+            writerThread = null
+        }
+
+        fun release() {
+
+            if (released) {
+                return
+            }
+
+            quiesce()
+
+            track.flush()
+
+            track.release()
+
+            released = true
+        }
+
 }

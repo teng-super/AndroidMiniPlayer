@@ -53,8 +53,6 @@ target_include_directories(player PRIVATE
         "${FFMPEG_ROOT}/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/core/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/core/audio/include"
-        "${CMAKE_CURRENT_SOURCE_DIR}/audio"
-
 )
 
 find_library(log-lib log) # Android Logcat

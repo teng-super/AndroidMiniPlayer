@@ -1,10 +1,14 @@
-#include <jni.h>
+#include<jni.h>
 #include <cstdio>
 #include "core/include/log.h"
 #include "core/include/ffmpeg_error.h"
 #include <android/native_window_jni.h>
 #include <string>
 #include "player_core.h"
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <limits>
 
 extern "C" {
 #include <libavutil/avutil.h>
@@ -40,9 +44,38 @@ Java_com_example_androidminiplayer_MainActivity_nativeFFmpegBanner(
 namespace {
 
     JavaVM* g_vm = nullptr;
-    mp::PlayerCore* ToCore(jlong handle) {
-        return reinterpret_cast<mp::PlayerCore*>(handle);
+    std::mutex g_core_mu;
+
+    std::unordered_map< jlong,std::shared_ptr<mp::PlayerCore> > g_cores;
+
+    jlong g_next_handle = 1;
+    std::shared_ptr<mp::PlayerCore> ToCore(jlong handle) {
+
+        std::lock_guard<std::mutex> lock(g_core_mu);
+
+        auto it = g_cores.find(handle);
+        if (it == g_cores.end()) {
+            return nullptr;
+        }
+
+        return it->second;//哈希表的值，让引用计数加一
     }
+
+    // ② 取出并注销播放器（新增在这里）
+    std::shared_ptr<mp::PlayerCore> TakeCore(jlong handle) {
+
+        std::lock_guard<std::mutex> lock(g_core_mu);
+
+        auto it = g_cores.find(handle);
+        if (it == g_cores.end()) {
+            return nullptr;
+        }
+        auto core = it->second;
+        g_cores.erase(it);
+
+        return core;
+    }
+
     jlong NativeCreate(
             JNIEnv* env,
             jobject /*thiz*/,
@@ -97,15 +130,51 @@ namespace {
         listener.on_completed = onCompleted;
         listener.on_error = onError;
 
-        // ⑤ 创建真正的播放器核心
-        auto* core = new mp::PlayerCore(listener , use_gl == JNI_TRUE);
+        std::shared_ptr<mp::PlayerCore> core;
 
-        // ⑥ 返回 native handle
-        return reinterpret_cast<jlong>(core);
+        try {
+
+            core = std::make_shared<mp::PlayerCore>(
+                    listener,
+                    use_gl == JNI_TRUE
+            );
+
+        }
+        catch (...) {
+
+            env->DeleteGlobalRef(globalListener);
+
+            LOGE("PlayerCore creation failed");
+
+            return 0;
+        }
+
+        try {
+
+            std::lock_guard<std::mutex> lock(g_core_mu);
+
+            if (g_next_handle ==
+                    std::numeric_limits<jlong>::max()) {
+                return 0;
+            }
+
+            const jlong handle = g_next_handle++;
+
+            g_cores.emplace(handle, core);//哈希表内插值
+
+            return handle;
+
+        } catch (...) {
+
+            LOGE("PlayerCore registration failed");
+
+            return 0;
+        }
+
     }
 
     jboolean NativePrepare(JNIEnv* env,jobject,jlong handle,jstring jpath) {
-        auto* core = ToCore(handle);
+        auto core = ToCore(handle);
 
         if (!core || !jpath) {
             return JNI_FALSE;
@@ -125,7 +194,7 @@ namespace {
     }
 
     jboolean NativeStart(JNIEnv*,jobject , jlong handle) {
-        auto* core = ToCore(handle);
+        auto core = ToCore(handle);
 
         return (core && core->Start())
                 ? JNI_TRUE
@@ -133,19 +202,19 @@ namespace {
     }
 
     void NativePause(JNIEnv*, jobject, jlong handle) {
-        if (auto* core = ToCore(handle)) {
+        if (auto core = ToCore(handle)) {
             core->Pause();
         }
     }
 
     void NativeResume(JNIEnv*, jobject, jlong handle) {
-        if (auto* core = ToCore(handle)) {
+        if (auto core = ToCore(handle)) {
             core->Resume();
         }
     }
 
     void NativeStop(JNIEnv*, jobject, jlong handle) {
-        if (auto* core = ToCore(handle)) {
+        if (auto core = ToCore(handle)) {
             core->Stop();
         }
     }
@@ -155,7 +224,7 @@ namespace {
             jlong handle,
             jobject jsurface
     ) {
-        auto* core = ToCore(handle);
+        auto core = ToCore(handle);
 
         if (!core) {
             return;
@@ -175,7 +244,7 @@ void NativeSetGrayscale(
         jboolean on
 ) {
 
-    auto* core = ToCore(handle);
+    auto core = ToCore(handle);
 
     if (core) {
 
@@ -184,7 +253,7 @@ void NativeSetGrayscale(
 }
 
     void NativeRelease(JNIEnv* env,jobject,jlong handle) {
-        auto* core = ToCore(handle);
+        auto core = ToCore(handle);
 
         if (!core) {
             return;
@@ -197,8 +266,57 @@ void NativeSetGrayscale(
         // 删除 JNI 全局引用
         core->ReleaseListener(env);
 
-        // 最后销毁 C++ 对象
-        delete core;
+    }
+
+    jint NativeAudioSampleRate(JNIEnv* env , jobject , jlong handle) {
+        auto core = ToCore(handle);
+
+        if (!core) {
+            return 0;
+        }
+
+        return core->AudioSampleRate();
+    }
+
+    jint NativeAudioPull(
+            JNIEnv* env , jobject,
+            jlong handle , jobject buffer , jint maxBytes
+    ) {
+
+        auto core = ToCore(handle);//查表返回shared_ptr的引用
+
+        if (!core || !buffer || maxBytes < 0 || maxBytes % 4 != 0) {
+            return -1;
+        }
+
+        // 获取 DirectByteBuffer 的容量
+        jlong capacity = env->GetDirectBufferCapacity(buffer);
+
+        if (capacity < 0 || maxBytes > capacity) {
+            return -1;
+        }
+
+        // 获取 DirectByteBuffer 的内存地址
+        auto* dst = static_cast<uint8_t*>( env->GetDirectBufferAddress(buffer) );
+
+        if (!dst) {
+            return -1;
+        }
+
+        return core->AudioPull(dst, maxBytes);
+    }
+
+    void NativeAudioSetPlayedFrames( JNIEnv* env , jobject,jlong handle,jlong frames) {
+
+        auto core = ToCore(handle);
+
+        if (!core || frames < 0) {
+            return;
+        }
+
+        core->AudioSetPlayedFrames(
+                static_cast<int64_t>(frames)
+        );
     }
 
     //重中之重，动态注册表（但是原理比较简单）
@@ -206,47 +324,62 @@ void NativeSetGrayscale(
             {
                     "nativeCreate",
                     "(Lcom/example/androidminiplayer/MiniPlayer$Listener;Z)J",
-                    (void*)NativeCreate
+                    (void *) NativeCreate
             },
             {
                     "nativePrepare",
                     "(JLjava/lang/String;)Z",
-                    (void*)NativePrepare
+                    (void *) NativePrepare
             },
             {
                     "nativeStart",
                     "(J)Z",
-                    (void*)NativeStart
+                    (void *) NativeStart
             },
             {
                     "nativePause",
                     "(J)V",
-                    (void*)NativePause
+                    (void *) NativePause
             },
             {
                     "nativeResume",
                     "(J)V",
-                    (void*)NativeResume
+                    (void *) NativeResume
             },
             {
                     "nativeStop",
                     "(J)V",
-                    (void*)NativeStop
+                    (void *) NativeStop
             },
             {
                     "nativeSetSurface",
                     "(JLandroid/view/Surface;)V",
-                    (void*)NativeSetSurface
+                    (void *) NativeSetSurface
             },
             {
                     "nativeSetGrayscale",
                     "(JZ)V",
-                    (void*)NativeSetGrayscale
+                    (void *) NativeSetGrayscale
             },
             {
                     "nativeRelease",
                     "(J)V",
-                    (void*)NativeRelease
+                    (void *) NativeRelease
+            },
+            {
+                "nativeAudioSampleRate",
+                        "(J)I",
+                        (void *) NativeAudioSampleRate
+            },
+            {
+                "nativeAudioPull",
+                        "(JLjava/nio/ByteBuffer;I)I",
+                        (void *) NativeAudioPull
+            },
+            {
+                "nativeAudioSetPlayedFrames",
+                        "(JJ)V",
+                        (void *) NativeAudioSetPlayedFrames
             }
     };
 } // namespace
