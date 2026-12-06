@@ -17,6 +17,8 @@
 #include "audio_decoder.h"
 #include "audio_pipeline.h"
 #include "audiotrack_output.h"
+#include "audio_clock.h"
+#include "sync_controller.h"
 
 namespace mp{
     struct JavaListener {
@@ -65,6 +67,8 @@ namespace mp{
         VideoDecoder decoder_; // 桌面类，原样
         AudioDecoder audio_decoder_;
         AudioPipeline audio_pipeline_;
+        SyncController sync_;
+        AudioClock audio_clock_;
 
         std::unique_ptr<IVideoRenderer> renderer_;//抽象类，不能直接创建对象
 
@@ -87,5 +91,6 @@ namespace mp{
         std::mutex pause_mtx_;
         std::atomic<bool> paused_{false};
         int64_t frame_interval_us_ = 33333; // 粗放节奏，Prepare 时按真实帧率算
+        AVRational video_time_base_{0, 1};
     };
 }

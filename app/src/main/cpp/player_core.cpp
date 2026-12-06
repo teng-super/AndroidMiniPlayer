@@ -8,6 +8,8 @@
 #include "video_renderer.h"
 #include "gl/gl_video_renderer.h"
 #include <utility>
+#include <algorithm>
+#include <cmath>
 
 namespace mp {
     namespace {
@@ -212,6 +214,7 @@ namespace mp {
             listener_.NotifyError(-2, "decoder open failed");
             return false;
         }
+        video_time_base_ = demuxer_.video_time_base();
 
         // ===== A4 音频模块初始化 =====
 
@@ -247,6 +250,9 @@ namespace mp {
                 );
                 return false;
             }
+
+            audio_clock_.Bind(&audio_pipeline_);
+
             LOGD("Audio pipeline prepared");
         } else {
             LOGD("Video-only playback");
@@ -354,6 +360,9 @@ namespace mp {
         // 下一帧允许播放的时间
         auto next_frame_time = Clock::now();
 
+        // ★ 当前等待处理的视频帧
+        AVFramePtr frame;
+
         while (!stop_requested_.load()) {
 
             // 2. 记录当前控制事件序号
@@ -380,48 +389,133 @@ namespace mp {
                 continue;//假如暂停的时候息屏可以直接上去解绑了surface
             }
 
-            // 6. 控制视频播放节奏
-            if (Clock::now() < next_frame_time) {
+            // 5. 没有待处理帧，才获取新帧
+            if (!frame) {
 
-                control_pulse_.WaitUntil(
-                        before,
-                        next_frame_time
-                );
+                auto opt = decoder_.frame_queue().try_pop();
 
-                continue;
-            }
+                if (!opt) {
 
-            // 7. 非阻塞式获取视频帧
-            auto opt = decoder_.frame_queue().try_pop();
+                    if (decoder_.frame_queue().ClosedAndEmpty()) {
+                        break;
+                    }
 
-            if (!opt) {
+                    control_pulse_.WaitUntil(
+                            before,
+                            Clock::now() + poll_interval
+                    );
 
-                // 队列已经彻底结束
-                if (decoder_.frame_queue().ClosedAndEmpty()) {
-                    break;
+                    continue;
                 }
 
-                // 暂时没有视频帧
-                control_pulse_.WaitUntil(
-                        before,
-                        Clock::now() + poll_interval
-                );
-
-                continue;
+                frame.reset(*opt);
             }
 
-            // 8. 接管视频帧所有权
-            AVFramePtr frame(*opt);
+            // 6. 获取视频时间戳
+            int64_t ts = frame->best_effort_timestamp;
 
+            if (ts == AV_NOPTS_VALUE) {
+                ts = frame->pts;
+            }
+
+            // 判断视频时间戳是否有效
+            bool valid_video_pts =
+                    ts != AV_NOPTS_VALUE &&
+                            video_time_base_.num > 0 &&
+                            video_time_base_.den > 0;
+
+            // 7. 获取音频主时钟
+            auto audio_time = audio_clock_.GetSeconds();
+
+            // 音频已经完全播放结束，退回视频节奏控制
+            if (has_audio_ && audio_pipeline_.Drained()) {
+                audio_time.reset();
+            }
+
+            // 8. 音视频同步
+            if (valid_video_pts &&
+                    audio_time.has_value() &&
+                    std::isfinite(*audio_time)) {
+
+                double video_pts =
+                        ts * av_q2d(video_time_base_);
+
+                SyncDecision decision =
+                        sync_.Decide(video_pts, audio_time);
+
+                if (decision.action == SyncAction::kDisplay) {
+                    LOGD(
+                            "AVSYNC: audio=%.3f video=%.3f diff=%.1fms",
+                            *audio_time,
+                            video_pts,
+                            (video_pts - *audio_time) * 1000.0
+                    );
+                }//检查具体误差
+
+                // 落后：丢弃当前帧
+                if (decision.action == SyncAction::kDrop) {
+
+                    LOGD("SYNC DROP: diff=%.3f",
+                            *audio_time - video_pts);
+
+                    frame.reset();
+
+                    continue;
+                }
+
+                // 超前：保留当前帧，等待音频追上
+                if (decision.action == SyncAction::kWait) {
+
+                    double wait_seconds =
+                            std::min(decision.wait_seconds, 0.02);
+
+                    auto duration =
+                            std::chrono::duration_cast<Clock::duration>(
+                                    std::chrono::duration<double>(
+                                            wait_seconds
+                                    )
+                            );
+
+                    control_pulse_.WaitUntil(
+                            before,
+                            Clock::now() + duration
+                    );
+
+                    continue;
+                }
+
+                // Display：继续向下执行
+            }
+
+                // 9. 没有有效同步时钟，使用原来的播放节奏
+            else {
+
+                if (Clock::now() < next_frame_time) {
+
+                    control_pulse_.WaitUntil(
+                            before,
+                            next_frame_time
+                    );
+
+                    continue;
+                }
+            }
+
+            // 10. 渲染前再次检查控制状态
             if (stop_requested_.load()) {
                 break;
             }
 
-            // 9. 正式渲染
+            if (paused_.load()) {
+                continue;
+            }
+
+
+            // 11. 正式渲染
             const bool success = renderer_->RenderFrame(frame.get());
 
 
-            // 10. 首帧渲染日志
+            // 12. 首帧渲染日志
             if (success && !first_frame_rendered) {
 
                 first_frame_rendered = true;
@@ -434,11 +528,16 @@ namespace mp {
                 );
             }
 
-            // 11. 设置下一帧允许播放的时间
+            // 13. 当前帧处理结束
+            frame.reset();
+
+            // 为备用节奏控制记录下一帧时间
             next_frame_time = Clock::now() + interval;
         }
 
-        // 12. 在渲染线程退出前释放资源
+        // 释放可能尚未渲染的帧
+        frame.reset();
+
         renderer_->OnRenderThreadExit();
 
         LOGD("PlayerCore::RenderLoop exiting");
