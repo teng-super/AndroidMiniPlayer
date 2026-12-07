@@ -5,15 +5,14 @@ import android.os.Bundle
 import android.util.Log
 import android.widget.Button
 import android.widget.TextView
-
 import androidx.appcompat.app.AppCompatActivity
-
 import java.io.File
 import java.io.IOException
-
 import android.content.Intent
 import android.widget.Switch
 import android.widget.ToggleButton
+import android.view.View
+import android.widget.ImageView
 
 class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
 
@@ -26,10 +25,12 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
     private lateinit var playButton: Button
     private lateinit var glSwitch: Switch
     private lateinit var grayToggle: ToggleButton
+    private lateinit var pauseOverlay: ImageView // 👈 新增：绑定暂停遮罩图标
 
     private var player: MiniPlayer? = null
 
     private var prepared = false
+    private var userPaused = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -43,6 +44,7 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
         playButton = findViewById(R.id.playButton)
         glSwitch = findViewById(R.id.glSwitch)
         grayToggle = findViewById(R.id.grayToggle)
+        pauseOverlay = findViewById(R.id.pauseOverlay)
         glSwitch.isChecked = true//默认选择GPU后端
 
         findViewById<Button>(
@@ -55,6 +57,34 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
                     GlPlaygroundActivity::class.java
                 )
             )
+        }
+
+        renderView.setOnClickListener {
+
+            val p = player ?: return@setOnClickListener
+
+            if (!prepared) {
+                return@setOnClickListener
+            }
+
+            if (userPaused) {
+                p.resume()
+
+                userPaused = false
+                statusText.text = "playing"
+
+                // 恢复播放：隐藏暂停图标
+                pauseOverlay.visibility = View.GONE
+
+            } else {
+                p.pause()
+
+                userPaused = true
+                statusText.text = "paused"
+
+                //暂停播放：显示暂停图标
+                pauseOverlay.visibility = View.VISIBLE
+            }
         }
 
         // ⑤ 用户点击播放
@@ -147,12 +177,14 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
 
         runOnUiThread {
 
-            prepared = true
-
             statusText.text = "prepared ${width}x$height"
 
-            // 准备完成后启动三条工作线程
-            if (player?.start() != true) {
+                if (player?.start() == true) {
+                    prepared = true
+                    userPaused = false
+                }
+                else {
+                prepared = false
                 statusText.text = "start failed"
             }
         }
@@ -179,7 +211,9 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
     override fun onStart() {
         super.onStart()
 
-        player?.resume()
+        if (prepared && !userPaused) {
+            player?.resume()//防止暂停时切了后台结果切回来又自动播放
+        }
     }
 
     override fun onStop() {

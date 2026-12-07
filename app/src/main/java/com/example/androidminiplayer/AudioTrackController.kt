@@ -161,31 +161,41 @@ class AudioTrackController (
                     buffer.limit(n)
                 }
 
-                // 2. 非阻塞写入 AudioTrack//这个是android上层的track，顶层，以及要播放了
-                var written = 0
+            // 3. 写入设备之前再次检查状态
+            synchronized(gate) {
 
-                if (buffer.hasRemaining()) {
+                if (!running) {
+                    return
+                }
 
-                    written = track.write(
-                        buffer,
-                        buffer.remaining(),
-                        AudioTrack.WRITE_NON_BLOCKING
-                    )
+                if (!paused) {
 
-                    check(written >= 0) {
-                        "AudioTrack write failed: $written"
+                    var written = 0
+
+                    if (buffer.hasRemaining()) {
+
+                        written = track.write(
+                            buffer,
+                            buffer.remaining(),
+                            AudioTrack.WRITE_NON_BLOCKING
+                        )
+
+                        check(written >= 0) {
+                            "AudioTrack write failed: $written"
+                        }
+                    }
+
+                    // 上报播放头进度
+                    reportPlayed(readPlayedFrames())
+
+                    // 暂时没有进展
+                    if (written == 0) {
+                        gate.wait(5L)
+                    //gate.wait(5L) 会在等待期间释放 gate 的锁，最长等待约5ms，随后重新竞争锁并返回
                     }
                 }
-
-                // 3. 上报设备播放进度
-                reportPlayed(readPlayedFrames())
-
-                // 4. 暂时没有进展，避免 CPU 空转
-                if (written == 0) {
-                    Thread.sleep(5)
-                }
             }
-
+        }
     }
 
     fun start() {
@@ -232,17 +242,20 @@ class AudioTrackController (
 
         fun pause() {
 
-            synchronized(gate) {
+        synchronized(gate) {
 
-                if (!running || paused) {
-                    return
-                }
-
-                track.pause()
-
-                paused = true
+            if (!running || paused) {
+                return
             }
+
+            track.pause()
+
+            paused = true
+
+            // 暂停时最后一次同步设备播放头
+            reportPlayed(readPlayedFrames())
         }
+    }
 
         fun resume() {
             synchronized(gate) {
