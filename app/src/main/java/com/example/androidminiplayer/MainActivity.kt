@@ -148,21 +148,6 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
             // 10. 准备解封装器与解码器
             p.prepareAndStart(path)
 
-                statusText.text = "prepare failed"
-
-                renderView.player = null
-
-                p.release()
-
-                player = null
-
-                prepared = false
-
-                glSwitch.isEnabled = true
-
-                grayToggle.isEnabled = true
-
-                playButton.isEnabled = true
             }
 
         grayToggle.setOnCheckedChangeListener { _, on ->
@@ -209,6 +194,8 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
 
         playButton.isEnabled = true
 
+        userPaused = false
+
         statusText.text = "error $code: $message"
     }
 
@@ -228,18 +215,11 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
     }
 
     override fun onDestroy() {
-        // RenderView 不再向播放器转发 Surface 事件
         renderView.player = null
-
-        // 主动解绑 native 窗口
-        player?.setSurface(null)
-
-        // 停止线程并销毁 C++ PlayerCore
-        player?.release()
+        player?.release() // 内部已经包含同步解绑Surface
         player = null
         super.onDestroy()
     }
-}
 
 // 复制 assets 中的 sample.mp4 到应用私有目录
 private fun ensureTestVideo(context: Context): String {
@@ -258,4 +238,5 @@ private fun ensureTestVideo(context: Context): String {
     }
 
     return out.absolutePath
+    }
 }

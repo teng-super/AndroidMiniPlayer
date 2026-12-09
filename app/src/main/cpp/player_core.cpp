@@ -785,17 +785,8 @@ namespace mp {
         return true;
     }
 
-    double Demuxer::DurationSeconds() const {
-
-        if (!fmt_ctx_ ||
-                fmt_ctx_->duration == AV_NOPTS_VALUE ||
-                fmt_ctx_->duration <= 0) {
-
-            return 0.0;
-        }
-
-        return static_cast<double>(fmt_ctx_->duration)
-                / AV_TIME_BASE;
+    double PlayerCore::DurationSeconds() const {
+        return demuxer_.DurationSeconds();
     }
 
 } // namespace mp

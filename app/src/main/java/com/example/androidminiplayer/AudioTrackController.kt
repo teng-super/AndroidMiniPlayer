@@ -199,49 +199,43 @@ class AudioTrackController (
     }
 
     fun start(startPaused: Boolean = false) {
-
-        synchronized(gate) {//这个是上互斥锁的意思，里面的是kotlin特有的条件变量
-
+        synchronized(gate) {
             check(!released)
             check(!started)
 
-            if (!startPaused) {//暂停时seek的适配
-                track.play()
-            }
-
+            if (!startPaused) track.play()
             running = true
             paused = startPaused
 
+            // 1. 创建 Writer，处理运行期间的异常
             val worker = Thread({
-
                 try {
                     writerLoop()
                 }
                 catch (e: Exception) {
-                    running = false
-                    writerThread = null
-                    if (!startPaused) {
-                        track.pause()
+                    synchronized(gate) {
+                        running = false
+                        gate.notifyAll()
                     }
-                    throw e
+                    reportFailure(e) // 将错误交给控制层处理
                 }
-
             }, "AudioTrackWriter")
 
             writerThread = worker
 
+            // 2. 启动 Writer，处理线程创建失败
             try {
                 worker.start()
                 started = true
-            } catch (e: Exception) {
+            }
+            catch (e: Exception) {
                 running = false
                 writerThread = null
-                track.pause()
+                if (!startPaused) track.pause()
                 throw e
             }
         }
     }
-
         fun pause() {
 
         synchronized(gate) {
