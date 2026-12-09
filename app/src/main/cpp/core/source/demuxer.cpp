@@ -276,19 +276,29 @@ namespace mp {
             );
 
     }
-        void Demuxer::Stop() {
+    void Demuxer::RequestStop() {
 
-            thread_.request_stop();
+        thread_.request_stop();
 
-            video_packet_queue_.Close();
+        video_packet_queue_.Close();
 
-            audio_packet_queue_.Close();
+        audio_packet_queue_.Close();
+    }
 
-            if (thread_.joinable()) {
+    void Demuxer::Join() {
 
-                thread_.join();
-            }
+        if (thread_.joinable()) {
+
+            thread_.join();
         }
+    }
+
+    void Demuxer::Stop() {
+
+        RequestStop();
+
+        Join();
+    }
 
     AVCodecParameters* Demuxer::video_codecpar() const {
 

@@ -111,6 +111,15 @@ namespace mp{
         bool Closed() const {
             return stop_.load();
         }
+
+        bool ResetAfterJoin() {
+            std::lock_guard<std::mutex> lock(mtx);
+            if (!stop_.load() || !q.empty()) {
+                return false;
+            }
+            stop_.store(false);
+            return true;
+        }
     };
 
 }

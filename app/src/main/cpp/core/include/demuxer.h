@@ -80,6 +80,10 @@ namespace mp {
             return end_reason_.load();
         }
 
+        void RequestStop();
+
+        void Join();
+
     private:
         void Run(std::stop_token st  , bool route_audio);
 

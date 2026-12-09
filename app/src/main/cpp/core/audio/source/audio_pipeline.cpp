@@ -428,10 +428,6 @@ namespace mp {
 
     void AudioPipeline::RequestStop() {
 
-        if (!fill_thread_.joinable()) {
-            return;
-        }
-
         fill_thread_.request_stop();
 
         pcm_.Close();
@@ -477,6 +473,71 @@ namespace mp {
         }
 
         return output_->PlayedFrames();
+    }
+
+    bool AudioPipeline::ResetAfterJoin(double fallback_pts) {
+
+        // 1. 检查是否具备重置条件
+        if (fill_thread_.joinable() ||
+                !decoder_ ||
+                !output_ ||
+                !std::isfinite(fallback_pts)) {
+
+            LOGE("AudioPipeline cannot reset");
+
+            return false;
+        }
+
+        // 2. 获取下一轮播放的世代号
+        const auto generation = pcm_.generation();
+
+        if (generation ==
+                std::numeric_limits<std::uint64_t>::max()) {
+
+            return false;
+        }
+
+        try {
+
+            // 3. 清除重采样器内部残留
+            resampler_.Reset();
+
+            // 4. 清空 PCM，更新世代号并重新开放
+            pcm_.ResetAfterJoin(generation + 1);
+
+            // 5. 重置消费侧时间统计
+            {
+                std::lock_guard<std::mutex> lock(pull_mu_);
+
+                first_pulled_pts_.reset();
+
+                pulled_frames_ = 0;
+
+                output_->ResetPlayedFramesAfterJoin();
+            }
+
+            // 6. 更新备用媒体时间
+            fallback_pts_ = fallback_pts;
+
+            // 7. 恢复为可启动状态
+            end_reason_.store(EndReason::kNotStarted);
+
+            LOGD("AudioPipeline reset: generation=%llu target=%.3f",
+                    static_cast<unsigned long long>(generation + 1),
+                    fallback_pts);
+
+            return true;
+
+        } catch (...) {
+
+            pcm_.Close();
+
+            end_reason_.store(EndReason::kFailed);
+
+            LOGE("AudioPipeline reset failed");
+
+            return false;
+        }
     }
 
 }

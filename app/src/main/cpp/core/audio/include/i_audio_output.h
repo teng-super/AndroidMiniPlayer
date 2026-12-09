@@ -28,6 +28,8 @@ namespace mp {
 
         // 后端报告的累计播放采样帧数
         virtual int64_t PlayedFrames() = 0;
+
+        virtual void ResetPlayedFramesAfterJoin() = 0;
     };
 
 } // namespace mp

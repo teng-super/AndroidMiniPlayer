@@ -198,17 +198,19 @@ class AudioTrackController (
         }
     }
 
-    fun start() {
+    fun start(startPaused: Boolean = false) {
 
         synchronized(gate) {//这个是上互斥锁的意思，里面的是kotlin特有的条件变量
 
             check(!released)
             check(!started)
 
-            track.play()
+            if (!startPaused) {//暂停时seek的适配
+                track.play()
+            }
 
             running = true
-            paused = false
+            paused = startPaused
 
             val worker = Thread({
 

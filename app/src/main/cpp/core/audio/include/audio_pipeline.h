@@ -81,6 +81,9 @@ namespace mp {
             return output_.get();
         }
 
+        bool ResetAfterJoin(double fallback_pts);
+        //当新一轮音频没有有效 PTS 时，使用用户请求的目标时间作为备用锚点
+
     private:
 
         void FillLoop(std::stop_token st);

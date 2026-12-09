@@ -29,6 +29,9 @@ namespace mp {
         // 停止解码线程
         void Stop();
 
+        //重置与恢复解码管线
+        bool ResetAfterJoin();
+
         // 供外部消费解码完成的视频帧
         FrameQueue& frame_queue() {
             return frame_queue_;
@@ -52,6 +55,10 @@ namespace mp {
         void SetTimeBase(double time_base_sec) {
             time_base_sec_ = time_base_sec;
         }
+
+        void RequestStop();
+
+        void Join();
 
     private:
         // 解码线程主函数

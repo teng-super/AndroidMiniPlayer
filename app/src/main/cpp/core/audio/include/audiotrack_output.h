@@ -77,7 +77,7 @@ namespace mp {
             return channels_;
         }
 
-        void ResetPlayedFramesAfterJoin() {
+        void ResetPlayedFramesAfterJoin() override{
 
             played_frames_.store(0);
         }

@@ -39,6 +39,12 @@ namespace mp {
 
         void Stop();
 
+        bool ResetAfterJoin();
+
+        void RequestStop();
+
+        void Join();
+
         // ===== 音频参数 =====
 
         int sample_rate() const {

@@ -428,27 +428,31 @@ namespace mp {
         return DrainResult::kStopped;
     }
 
-    void AudioDecoder::Stop() {
+    void AudioDecoder::RequestStop() {
 
         thread_.request_stop();
-
-        // 唤醒阻塞在输入队列 pop() 的线程
 
         if (packet_queue_) {
 
             packet_queue_->Close();
         }
 
-        // 唤醒阻塞在输出队列 push() 的线程
-
         frame_queue_.Close();
+    }
 
-        // 确认线程真正退出
+    void AudioDecoder::Join() {
 
         if (thread_.joinable()) {
 
             thread_.join();
         }
+    }
+
+    void AudioDecoder::Stop() {
+
+        RequestStop();
+
+        Join();
     }
 
     AudioDecoder::~AudioDecoder() {
