@@ -10,6 +10,7 @@
 #include <optional>
 #include <thread>
 #include <stop_token>
+#include <limits>
 
 #include "audio_decoder.h"
 #include "audio_resampler.h"

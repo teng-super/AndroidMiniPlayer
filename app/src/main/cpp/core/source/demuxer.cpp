@@ -3,6 +3,8 @@
 //
 #include "demuxer.h"
 #include "log.h"
+#include <cmath>
+#include <limits>
 
 namespace mp {
 
@@ -329,6 +331,98 @@ namespace mp {
                 fmt_ctx_->streams[video_stream_idx_],
                 nullptr
         );
+    }
+
+    bool Demuxer::SeekAfterJoin(double target_seconds) {
+
+        if (!fmt_ctx_ || thread_.joinable()) {
+            return false;
+        }
+
+        if (!video_packet_queue_.Closed() ||
+                !audio_packet_queue_.Closed()) {
+            return false;
+        }//确保之前的 Demuxer 线程已经完全结束（!thread_.joinable()）
+    //且音视频 Packet 队列都处于关闭状态，防止多线程竞争读写文件。
+        if (!std::isfinite(target_seconds) ||
+                target_seconds < 0.0) {
+            return false;
+        }
+
+        const double scaled = target_seconds * AV_TIME_BASE;
+
+        if (!std::isfinite(scaled) ||
+                scaled >= static_cast<double>(
+                        std::numeric_limits<int64_t>::max()
+                )) {
+            return false;
+        }
+
+        const int64_t target = static_cast<int64_t>(scaled);
+
+        //将输入的秒数（如 15.5 秒）乘以 FFmpeg 内部微秒基准
+        // AV_TIME_BASE（1,000,000），换算成 int64_t 时间戳。
+
+        int ret = avformat_seek_file(
+                fmt_ctx_.get(),
+                -1,
+                std::numeric_limits<int64_t>::min(),
+                target,
+                target,
+                0
+        );
+
+        //将文件读取指针精确移动到目标时间戳附近最近的关键帧（I 帧）
+
+        if (ret < 0) {
+            LOGE("Seek failed: target=%.3f ret=%d",
+                    target_seconds, ret);
+            return false;
+        }
+
+        LOGD("Seek successful: target=%.3f", target_seconds);
+
+        return true;
+    }
+
+    bool Demuxer::ResetAfterJoin() {
+        //在 Seek 跳转文件位置后，清空旧队列数据并恢复队列开启状态。
+        if (thread_.joinable() ||
+                !video_packet_queue_.Closed() ||
+                !audio_packet_queue_.Closed()) {
+            return false;
+        }
+
+        video_packet_queue_.Clear([](AVPacket* pkt) {
+            av_packet_free(&pkt);
+        });
+
+        audio_packet_queue_.Clear([](AVPacket* pkt) {
+            av_packet_free(&pkt);
+        });
+
+        if (!video_packet_queue_.ResetAfterJoin() ||
+                !audio_packet_queue_.ResetAfterJoin()) {
+            return false;
+        }//调用 ResetAfterJoin() 将队列的关闭标志位 stop_ 设回 false
+        // 使其恢复可读可写状态。
+
+        end_reason_.store(EndReason::kNotStarted);
+
+        return true;
+    }
+
+    double Demuxer::DurationSeconds() const {
+
+        if (!fmt_ctx_ ||
+                fmt_ctx_->duration == AV_NOPTS_VALUE ||
+                fmt_ctx_->duration <= 0) {
+            return 0.0;
+        }
+
+        return static_cast<double>(fmt_ctx_->duration)
+                / AV_TIME_BASE;
+        //视频总时长
     }
 
 } // namespace mp

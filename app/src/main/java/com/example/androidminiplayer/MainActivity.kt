@@ -146,7 +146,7 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
             statusText.text = "$backend preparing..."
 
             // 10. 准备解封装器与解码器
-            if (!p.prepare(path)) {
+            p.prepareAndStart(path)
 
                 statusText.text = "prepare failed"
 
@@ -164,7 +164,6 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
 
                 playButton.isEnabled = true
             }
-        }
 
         grayToggle.setOnCheckedChangeListener { _, on ->
             player?.setGrayscale(on)
@@ -174,28 +173,19 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
 
     // FFmpeg 初始化完成后的回调
     override fun onPrepared(width: Int, height: Int) {
+        prepared = true
 
-        runOnUiThread {
+        userPaused = false
 
-            statusText.text = "prepared ${width}x$height"
+        pauseOverlay.visibility = View.GONE
 
-                if (player?.start() == true) {
-                    prepared = true
-                    userPaused = false
-                }
-                else {
-                prepared = false
-                statusText.text = "start failed"
-            }
-        }
+        statusText.text = "prepared ${width}x$height"
     }
 
     // 视频播放结束
     override fun onCompleted() {
-
-        runOnUiThread {
-            statusText.text = "completed"
-        }
+        prepared = false
+        statusText.text = "completed"
     }
 
     // 播放错误
@@ -203,16 +193,30 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
 
         Log.e(TAG, "onError code=$code message=$message")
 
-        runOnUiThread {
-            statusText.text = "error $code: $message"
-        }
+        prepared = false
+
+        renderView.player = null
+
+        player?.release()
+
+        player = null
+
+        pauseOverlay.visibility = View.GONE
+
+        glSwitch.isEnabled = true
+
+        grayToggle.isEnabled = true
+
+        playButton.isEnabled = true
+
+        statusText.text = "error $code: $message"
     }
 
     override fun onStart() {
         super.onStart()
 
-        if (prepared && !userPaused) {
-            player?.resume()//防止暂停时切了后台结果切回来又自动播放
+        if (!userPaused) {//用户想不想看视频
+            player?.resume()
         }
     }
 

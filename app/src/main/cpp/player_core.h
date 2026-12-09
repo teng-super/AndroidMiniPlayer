@@ -36,7 +36,7 @@ namespace mp{
 
     class PlayerCore{
     public:
-        enum class State { kIdle, kPrepared, kPlaying, kPaused, kStopped, kError };
+        enum class State { kIdle, kPrepared, kPlaying, kPaused, kSeeking,kStopped, kError };
         explicit PlayerCore(
                 JavaListener listener,
                 bool use_gl = false
@@ -46,7 +46,7 @@ namespace mp{
         PlayerCore& operator=(const PlayerCore&) = delete;
         bool Prepare(const std::string& path); // demuxer+decoder 就位，回调onPrepared
 
-        bool Start(); // 三个线程全部跑起来
+        bool Start(bool start_paused = false); // 三个线程全部跑起来
         void Pause(); // 渲染线程挂起 → 背压自动停住全流水线
         void Resume();
         void Stop(); // 停线程并 join（可重复调用）
@@ -60,6 +60,11 @@ namespace mp{
         int AudioPull(uint8_t* dst, int maxBytes);
         // 更新设备报告的播放进度
         void AudioSetPlayedFrames(int64_t frames);
+        //获得总时长
+        double DurationSeconds() const;
+        //执行seek（由demuxer来）
+        bool Seek(double target_seconds);
+
 
     private:
         void RenderLoop(); // ★ 桌面 main 消费循环的化身（第六章给实现）
@@ -78,6 +83,26 @@ namespace mp{
         std::mutex window_mu_;
 
         OwnedWindow core_window_;
+
+        //seek相关接口
+        bool StartData(bool start_paused);
+        void RequestStopData();
+        void JoinData();
+        void QueueCurrentWindow();
+        bool FailData(int code, const char* message);
+
+        /*触发 Seek (拖动进度条)
+       │
+       ▼
+        1. RequestStopData() ──► 发送停止信号
+               │
+        2. JoinData()        ──► 等待 Demuxer/Decoder 线程彻底退出
+               │
+        3. [复位操作]        ──► 调用各个模块的 ResetAfterJoin()
+               │
+        4. QueueCurrentWindow()─► 重新绑定 Native 渲染窗口
+               │
+        5. StartData(...)    ──► 重新启动数据流水线 (若失败则调用 FailData)*/
 
 
 // 统一的控制事件通知机制

@@ -270,31 +270,28 @@ namespace mp {
         return true;
     }
 
-    bool PlayerCore::Start() {
+    bool PlayerCore::Start(bool start_paused) {
 
         if (state_.load() != State::kPrepared) {
+
             LOGE("Start: wrong state");
+
             return false;
         }
+
+        return StartData(start_paused);
+
+    }
+
+    bool PlayerCore::StartData(bool start_paused) {
 
         stop_requested_.store(false);
 
         {
             std::lock_guard<std::mutex> lock(pause_mtx_);
-            paused_.store(false);
+
+            paused_.store(start_paused);
         }
-
-        // 统一处理启动失败
-        auto fail = [this](int code, const char* msg) {
-
-            Stop();
-
-            state_.store(State::kError);
-
-            listener_.NotifyError(code, msg);
-
-            return false;
-        };
 
         try {
 
@@ -302,40 +299,55 @@ namespace mp {
             if (has_audio_) {
 
                 if (!audio_pipeline_.Start()) {
-                    return fail(-7, "audio pipeline start failed");
+                    return FailData(
+                            -7, "audio pipeline start failed"
+                    );
                 }
 
-                // 2. 启动音频解码器
                 if (!audio_decoder_.Start(demuxer_)) {
-                    return fail(-8, "audio decoder start failed");
+                    return FailData(
+                            -8, "audio decoder start failed"
+                    );
                 }
             }
 
-            // 3. 启动视频解码器
+            // 2. 启动视频解码器
             if (!decoder_.Start(
                     &demuxer_.video_packet_queue()
             )) {
-
-                return fail(-4, "video decoder start failed");
+                return FailData(
+                        -4, "video decoder start failed"
+                );
             }
 
-            // 4. 启动视频渲染线程
-            state_.store(State::kPlaying);
+            // 3. 为新的 Render 线程发布窗口
+            QueueCurrentWindow();
 
+            // 4. 启动视频渲染线程
             render_thread_ = std::thread(
                     &PlayerCore::RenderLoop,
                     this
             );
 
-            // 5. 最后启动解封装线程
+            // 5. 最后启动解封装器
             if (!demuxer_.Start(has_audio_)) {
-
-                return fail(-3, "demux thread start failed");
+                return FailData(
+                        -3, "demux thread start failed"
+                );
             }
+
+            // 6. 根据启动意图设置播放器状态
+            state_.store(
+                    start_paused
+                            ? State::kPaused
+                            : State::kPlaying
+            );
 
         } catch (...) {
 
-            return fail(-9, "player thread creation failed");
+            return FailData(
+                    -9, "player thread creation failed"
+            );
         }
 
         return true;
@@ -577,40 +589,61 @@ namespace mp {
         control_pulse_.Notify();
     }
 
-    void PlayerCore::Stop() {
+    void PlayerCore::RequestStopData() {
 
         stop_requested_.store(true);
 
-        {
-            std::lock_guard<std::mutex> lock(pause_mtx_);
-            paused_.store(false);
-        }
-
-        // 1. 唤醒渲染线程
         control_pulse_.Notify();
 
-        // 2. 请求 PCM 填充线程停止
+        // 所有模块先接收停止请求
         audio_pipeline_.RequestStop();
 
-        // 3. 停止音频解码线程
-        audio_decoder_.Stop();
+        audio_decoder_.RequestStop();
 
-        // 4. 停止视频解码线程
-        decoder_.Stop();
+        decoder_.RequestStop();
 
-        // 5. 停止解封装线程
-        demuxer_.Stop();
+        demuxer_.RequestStop();
+    }
 
-        // 6. 回收 PCM 填充线程
+    void PlayerCore::JoinData() {
+
         audio_pipeline_.Join();
 
-        // 7. 回收视频渲染线程
-        if (render_thread_.joinable()) {
+        audio_decoder_.Join();
 
+        decoder_.Join();
+
+        demuxer_.Join();
+
+        if (render_thread_.joinable()) {
             render_thread_.join();
         }
 
+        LOGD("All native data threads joined");
+    }
+
+    void PlayerCore::Stop() {
+
+        RequestStopData();
+
+        JoinData();
+
+        paused_.store(false);
+
         state_.store(State::kStopped);
+    }
+
+    void PlayerCore::QueueCurrentWindow() {
+
+        std::lock_guard<std::mutex> lock(window_mu_);
+
+        if (core_window_) {
+            ANativeWindow_acquire(core_window_.get());//引用计数加1防止被销毁
+        }
+
+        renderer_->QueueWindow(core_window_.get());
+
+        control_pulse_.Notify();
     }
 
     int PlayerCore::AudioPull(
@@ -638,6 +671,131 @@ namespace mp {
         if (output) {
             output->SetPlayedFrames(frames);
         }
+    }
+
+    bool PlayerCore::FailData(
+            int code,
+            const char* message
+    ) {
+        Stop();
+
+        state_.store(State::kError);
+
+        listener_.NotifyError(code, message);
+
+        return false;
+    }
+
+    bool PlayerCore::Seek(double target_seconds) {
+
+        // 1. 检查当前状态
+        const auto old_state = state_.load();
+
+        if (old_state != State::kPlaying &&
+                old_state != State::kPaused) {
+
+            LOGE("Seek rejected: wrong state");
+
+            return false;
+        }
+
+        // 2. 检查目标时间
+        const double duration = demuxer_.DurationSeconds();
+
+        if (!std::isfinite(target_seconds) ||
+                target_seconds < 0.0 ||
+                (duration > 0.0 && target_seconds > duration)) {
+
+            LOGE("Seek rejected: invalid target");
+
+            return false;
+        }
+
+        // 3. 保存用户原来的暂停意图
+        const bool was_paused =
+                old_state == State::kPaused;
+
+        state_.store(State::kSeeking);
+
+        LOGD("SEEK BEGIN: target=%.3f paused=%d",
+                target_seconds, static_cast<int>(was_paused));
+
+        try {
+
+            // 4. 停止所有 Native 数据线程
+            RequestStopData();
+
+            JoinData();
+
+            // =====================================
+            // Seek Barrier：旧 Native 线程全部退出
+            // =====================================
+
+            // 5. FFmpeg 定位
+            if (!demuxer_.SeekAfterJoin(target_seconds)) {
+
+                return FailData(-20, "seek failed");
+            }
+
+            // 6. 清理并重置 PacketQueue
+            if (!demuxer_.ResetAfterJoin()) {
+
+                return FailData(-21, "demux reset failed");
+            }
+
+            // 7. 刷新视频解码器
+            if (!decoder_.ResetAfterJoin()) {
+
+                return FailData(-22, "video decoder reset failed");
+            }
+
+            // 8. 重置音频链路
+            if (has_audio_) {
+
+                if (!audio_decoder_.ResetAfterJoin()) {
+
+                    return FailData(
+                            -23, "audio decoder reset failed"
+                    );
+                }
+
+                if (!audio_pipeline_.ResetAfterJoin(
+                        target_seconds
+                )) {
+
+                    return FailData(
+                            -24, "audio pipeline reset failed"
+                    );
+                }
+            }
+
+            // 9. 启动新一轮播放
+            if (!StartData(was_paused)) {
+
+                return false;
+            }
+
+        } catch (...) {
+
+            return FailData(-25, "seek exception");
+        }
+
+        LOGD("SEEK END: target=%.3f", target_seconds);
+
+        return true;
+    }
+
+    double Demuxer::DurationSeconds() const {
+
+        if (!fmt_ctx_ ||
+                fmt_ctx_->duration == AV_NOPTS_VALUE ||
+                fmt_ctx_->duration <= 0) {
+
+            return 0.0;
+        }
+
+        return static_cast<double>(fmt_ctx_->duration)
+                / AV_TIME_BASE;
     }
 
 } // namespace mp

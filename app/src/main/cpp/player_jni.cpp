@@ -193,12 +193,34 @@ namespace {
         return ok ? JNI_TRUE : JNI_FALSE;
     }
 
-    jboolean NativeStart(JNIEnv*,jobject , jlong handle) {
+    jboolean NativeStart(JNIEnv*,jobject , jlong handle ,  jboolean start_paused) {
         auto core = ToCore(handle);
 
-        return (core && core->Start())
+        return (core && core->Start(start_paused == JNI_TRUE))
                 ? JNI_TRUE
                 : JNI_FALSE;
+    }
+
+    jboolean NativeSeek( JNIEnv* , jobject , jlong handle , jdouble target_seconds) {
+        auto core = ToCore(handle);
+
+        if (!core) {
+            return JNI_FALSE;
+        }
+
+        return core->Seek(target_seconds)
+                ? JNI_TRUE
+                : JNI_FALSE;
+    }
+
+    jdouble NativeDuration(JNIEnv* , jobject , jlong handle) {
+        auto core = ToCore(handle);
+
+        if (!core) {
+            return 0.0;
+        }
+
+        return core->DurationSeconds();
     }
 
     void NativePause(JNIEnv*, jobject, jlong handle) {
@@ -253,7 +275,7 @@ void NativeSetGrayscale(
 }
 
     void NativeRelease(JNIEnv* env,jobject,jlong handle) {
-        auto core = ToCore(handle);
+        auto core = TakeCore(handle);
 
         if (!core) {
             return;
@@ -333,7 +355,7 @@ void NativeSetGrayscale(
             },
             {
                     "nativeStart",
-                    "(J)Z",
+                    "(JZ)Z",
                     (void *) NativeStart
             },
             {
@@ -380,7 +402,17 @@ void NativeSetGrayscale(
                 "nativeAudioSetPlayedFrames",
                         "(JJ)V",
                         (void *) NativeAudioSetPlayedFrames
-            }
+            },
+            {
+                "nativeSeek",
+                        "(JD)Z",
+                        (void*) NativeSeek
+            },
+            {
+                "nativeDuration",
+                        "(J)D",
+                        (void*) NativeDuration
+            },
     };
 } // namespace
 

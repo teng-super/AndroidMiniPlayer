@@ -84,6 +84,12 @@ namespace mp {
 
         void Join();
 
+        bool SeekAfterJoin(double target_seconds);
+
+        bool ResetAfterJoin();
+
+        double DurationSeconds() const;
+
     private:
         void Run(std::stop_token st  , bool route_audio);
 

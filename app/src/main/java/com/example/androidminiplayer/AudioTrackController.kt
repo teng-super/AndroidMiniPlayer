@@ -216,14 +216,14 @@ class AudioTrackController (
 
                 try {
                     writerLoop()
-                } catch (e: Exception) {
-
-                    synchronized(gate) {
-                        running = false
-                        gate.notifyAll()
+                }
+                catch (e: Exception) {
+                    running = false
+                    writerThread = null
+                    if (!startPaused) {
+                        track.pause()
                     }
-
-                    reportFailure(e)
+                    throw e
                 }
 
             }, "AudioTrackWriter")

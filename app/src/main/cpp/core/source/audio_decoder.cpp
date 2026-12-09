@@ -468,5 +468,30 @@ namespace mp {
         );
     }
 
+    bool AudioDecoder::ResetAfterJoin() {
+
+        if (!audio_ctx_ ||
+                thread_.joinable() ||
+                !frame_queue_.Closed()) {
+            return false;
+        }
+
+        frame_queue_.Clear([](AVFrame* frame) {
+            av_frame_free(&frame);
+        });
+
+        avcodec_flush_buffers(audio_ctx_.get());
+
+        if (!frame_queue_.ResetAfterJoin()) {
+            return false;
+        }
+
+        end_reason_.store(EndReason::kNotStarted);
+
+        first_frame_logged_ = false;
+
+        return true;
+    }
+
 
 } // namespace mp

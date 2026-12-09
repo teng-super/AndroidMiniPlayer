@@ -225,4 +225,21 @@ namespace mp {
         Join();
     }
 
+    bool VideoDecoder::ResetAfterJoin() {
+
+        if (!video_ctx_ ||
+                thread_.joinable() ||
+                !frame_queue_.Closed()) {
+            return false;
+        }
+
+        frame_queue_.Clear([](AVFrame* frame) {
+            av_frame_free(&frame);
+        });
+
+        avcodec_flush_buffers(video_ctx_.get());
+
+        return frame_queue_.ResetAfterJoin();
+    }
+
 }
