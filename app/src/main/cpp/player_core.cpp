@@ -265,6 +265,7 @@ namespace mp {
                 decoder_.width(), decoder_.height(),
                 static_cast<int>(decoder_.pixelformat()),
                 static_cast<long long>(frame_interval_us_));
+        current_position_seconds_.store(0.0, std::memory_order_relaxed);//写入当前时间
         state_.store(State::kPrepared);
         listener_.NotifyPrepared(decoder_.width(), decoder_.height());
         return true;
@@ -439,21 +440,20 @@ namespace mp {
             // 7. 获取音频主时钟
             auto audio_time = audio_clock_.GetSeconds();
 
-            // 音频已经完全播放结束，退回视频节奏控制
-            if (has_audio_ && audio_pipeline_.Drained()) {
-                audio_time.reset();
+            const bool audio_drained = has_audio_ && audio_pipeline_.Drained();
+            if (audio_drained) audio_time.reset();
+
+            const bool audio_clock_valid = audio_time.has_value() && std::isfinite(*audio_time);
+            const double video_pts = valid_video_pts ? ts * av_q2d(video_time_base_) : 0.0;
+
+            // 发布当前播放位置，没有音频的话就到下面渲染时候再说
+            if (audio_clock_valid) {
+                current_position_seconds_.store(*audio_time, std::memory_order_relaxed);
             }
 
             // 8. 音视频同步
-            if (valid_video_pts &&
-                    audio_time.has_value() &&
-                    std::isfinite(*audio_time)) {
-
-                double video_pts =
-                        ts * av_q2d(video_time_base_);
-
-                SyncDecision decision =
-                        sync_.Decide(video_pts, audio_time);
+            if (valid_video_pts && audio_clock_valid) {
+                SyncDecision decision = sync_.Decide(video_pts, audio_time);
 
                 if (decision.action == SyncAction::kDisplay) {
                     LOGD(
@@ -525,6 +525,11 @@ namespace mp {
 
             // 11. 正式渲染
             const bool success = renderer_->RenderFrame(frame.get());
+
+            // 没有有效音频时钟时，使用视频帧的PTS作为播放位置
+            if (success && valid_video_pts && !audio_clock_valid) {
+                current_position_seconds_.store(video_pts, std::memory_order_relaxed);
+            }
 
 
             // 12. 首帧渲染日志
@@ -769,6 +774,9 @@ namespace mp {
                 }
             }
 
+            // 更新新一轮播放的临时位置
+            current_position_seconds_.store(target_seconds, std::memory_order_relaxed);
+
             // 9. 启动新一轮播放
             if (!StartData(was_paused)) {
 
@@ -787,6 +795,10 @@ namespace mp {
 
     double PlayerCore::DurationSeconds() const {
         return demuxer_.DurationSeconds();
+    }
+
+    double PlayerCore::CurrentPositionSeconds() const {
+        return current_position_seconds_.load(std::memory_order_relaxed);
     }
 
 } // namespace mp

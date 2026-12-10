@@ -13,7 +13,10 @@ import android.widget.Switch
 import android.widget.ToggleButton
 import android.view.View
 import android.widget.ImageView
-
+import android.widget.SeekBar
+import android.os.Handler
+import android.os.Looper
+import java.util.Locale
 class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
 
     companion object {
@@ -26,11 +29,81 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
     private lateinit var glSwitch: Switch
     private lateinit var grayToggle: ToggleButton
     private lateinit var pauseOverlay: ImageView // 👈 新增：绑定暂停遮罩图标
-
+    private lateinit var seekBar: SeekBar
+    private lateinit var currentTimeText: TextView
+    private lateinit var durationText: TextView
     private var player: MiniPlayer? = null
 
     private var prepared = false
     private var userPaused = false
+    private var userSeeking = false
+    private var seekInFlight = false
+
+    private var durationSeconds = 0.0
+    private var foreground = false
+
+    // 绑定主线程的 Handler，用于调度进度条的定时循环更新任务
+    private val progressHandler = Handler(Looper.getMainLooper())
+
+    // 进度条定时循环更新任务（使用匿名 Runnable 对象）
+    private val progressUpdater = object : Runnable {
+        override fun run() {
+            // 1. 安全检查：如果视频未准备就绪，或者 App 当前退到了后台，终止本次刷新
+            if (!prepared || !foreground) return
+
+            // 2. 执行进度刷新：获取 C++ 底层最新播放秒数，更新 SeekBar 与时间文本
+            refreshProgress()
+
+            // 3. 【自驱动循环核心】：预约 250 毫秒（0.25 秒）后再次让 Handler 调用自己
+            progressHandler.postDelayed(this, 250L)
+        }
+    }
+
+    // 将秒数格式化为人类易读的时间字符串（如 01:25 或 01:15:30）
+    private fun formatTime(seconds: Double): String {
+        val total = seconds.toLong().coerceAtLeast(0L)
+        val h = total / 3600
+        val m = (total % 3600) / 60
+        val s = total % 60
+
+        return if (h > 0)
+            String.format(Locale.ROOT, "%d:%02d:%02d", h, m, s)
+        else
+            String.format(Locale.ROOT, "%02d:%02d", m, s)
+    }
+
+    // 刷新进度条与当前时间文本
+    private fun refreshProgress() {
+        val p = player ?: return
+        if (durationSeconds <= 0.0 || userSeeking || seekInFlight) return
+
+        // 从底层获取当前实际播放秒数，并约束在合法区间 [0, duration] 内
+        val position = p.currentPositionSeconds()
+            .coerceIn(0.0, durationSeconds)
+
+        // 归一化计算并更新 SeekBar 进度（0 ~ 1000）
+        seekBar.progress = (position * 1000.0).toInt()
+            .coerceIn(0, seekBar.max)
+
+        // 格式化并更新左侧当前时间文本（如 "00:15"）
+        currentTimeText.text = formatTime(position)
+    }
+
+    // 启动进度条定时刷新任务
+    private fun startProgressUpdates() {
+        // 先移除旧任务，防止重复启动多个 Handler 队列
+        progressHandler.removeCallbacks(progressUpdater)
+        if (prepared && foreground) {
+            // 将刷新任务投递给 Handler 开始第一轮运行
+            progressHandler.post(progressUpdater)//让主线程开始调用updater里面的那个接口函数
+        }
+    }
+
+    // 停止进度条定时刷新任务
+    private fun stopProgressUpdates() {
+        // 移除 Handler 队列中的刷新任务，停止轮询，节省 CPU 资源
+        progressHandler.removeCallbacks(progressUpdater)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -45,6 +118,10 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
         glSwitch = findViewById(R.id.glSwitch)
         grayToggle = findViewById(R.id.grayToggle)
         pauseOverlay = findViewById(R.id.pauseOverlay)
+        seekBar = findViewById(R.id.seekBar)
+        currentTimeText = findViewById(R.id.currentTimeText)
+        durationText = findViewById(R.id.durationText)
+
         glSwitch.isChecked = true//默认选择GPU后端
 
         findViewById<Button>(
@@ -154,27 +231,75 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
             player?.setGrayscale(on)
         }
 
+        seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+
+            // 用户开始拖动
+            override fun onStartTrackingTouch(bar: SeekBar) {
+                userSeeking = true
+            }
+
+            // 进度条发生变化
+            override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
+                if (fromUser && userSeeking) {
+                    currentTimeText.text = formatTime(progress / 1000.0)
+                }
+            }
+
+            // 用户松开手指
+            override fun onStopTrackingTouch(bar: SeekBar) {
+                userSeeking = false
+                val p = player ?: return
+                if (!prepared || !foreground || seekInFlight) return
+
+                val target = bar.progress / 1000.0
+                seekInFlight = true
+                seekBar.isEnabled = false
+
+                p.seek(target) { success ->
+                    if (player !== p) return@seek
+                    seekInFlight = false
+                    seekBar.isEnabled = prepared && durationSeconds > 0.0
+                    if (!success) Log.e(TAG, "Seek failed")
+                    refreshProgress()
+                }
+            }
+        })
+
     }
 
     // FFmpeg 初始化完成后的回调
     override fun onPrepared(width: Int, height: Int) {
         prepared = true
-
         userPaused = false
 
-        pauseOverlay.visibility = View.GONE
+        // 初始化进度条
+        durationSeconds = player?.durationSeconds() ?: 0.0
+        seekBar.max = (durationSeconds * 1000.0).toInt().coerceAtLeast(1)
+        seekBar.progress = 0
+        seekBar.isEnabled = durationSeconds > 0.0
+        currentTimeText.text = formatTime(0.0)
+        durationText.text = formatTime(durationSeconds)
 
+        // 原有逻辑
+        pauseOverlay.visibility = View.GONE
         statusText.text = "prepared ${width}x$height"
+
+        startProgressUpdates()
     }
 
     // 视频播放结束
     override fun onCompleted() {
+        stopProgressUpdates()
+        userSeeking = false
+        seekInFlight = false
+        seekBar.isEnabled = false
         prepared = false
         statusText.text = "completed"
     }
 
     // 播放错误
     override fun onError(code: Int, message: String) {
+        stopProgressUpdates()
 
         Log.e(TAG, "onError code=$code message=$message")
 
@@ -196,27 +321,32 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
 
         userPaused = false
 
+        userSeeking = false
+        seekInFlight = false
+        seekBar.isEnabled = false
+
         statusText.text = "error $code: $message"
     }
 
     override fun onStart() {
         super.onStart()
-
-        if (!userPaused) {//用户想不想看视频
-            player?.resume()
-        }
+        foreground = true
+        if (!userPaused) player?.resume()
+        startProgressUpdates()
     }
 
     override fun onStop() {
-
+        foreground = false
+        stopProgressUpdates()
         player?.pause()
-
         super.onStop()
     }
 
     override fun onDestroy() {
+        foreground = false
+        stopProgressUpdates()
         renderView.player = null
-        player?.release() // 内部已经包含同步解绑Surface
+        player?.release()
         player = null
         super.onDestroy()
     }

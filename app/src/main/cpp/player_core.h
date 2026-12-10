@@ -65,6 +65,8 @@ namespace mp{
         //执行seek（由demuxer来）
         bool Seek(double target_seconds);
 
+        double CurrentPositionSeconds() const;
+
 
     private:
         void RenderLoop(); // ★ 桌面 main 消费循环的化身（第六章给实现）
@@ -74,6 +76,7 @@ namespace mp{
         AudioPipeline audio_pipeline_;
         SyncController sync_;
         AudioClock audio_clock_;
+        std::atomic<double> current_position_seconds_{0.0};
 
         std::unique_ptr<IVideoRenderer> renderer_;//抽象类，不能直接创建对象
 

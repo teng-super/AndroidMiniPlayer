@@ -284,6 +284,26 @@ class MiniPlayer(
     }
 
     // ==========================================
+    // 播放位置查询
+    // ==========================================
+
+    fun durationSeconds(): Double {
+        checkUiThread()
+        if (closed || handle == 0L) return 0.0
+
+        val value = nativeDuration(handle)
+        return value.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+    }
+
+    fun currentPositionSeconds(): Double {
+        checkUiThread()
+        if (closed || handle == 0L) return 0.0
+
+        val value = nativeCurrentPosition(handle)
+        return value.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+    }
+
+    // ==========================================
     // 8. Seek
     // ==========================================
 
@@ -457,4 +477,8 @@ class MiniPlayer(
         handle: Long,
         frames: Long
     )
+
+    private external fun nativeCurrentPosition(
+        handle: Long
+    ): Double
 }

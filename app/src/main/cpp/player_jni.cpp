@@ -341,6 +341,12 @@ void NativeSetGrayscale(
         );
     }
 
+    jdouble NativeCurrentPosition(JNIEnv*, jobject, jlong handle) {
+        auto core = ToCore(handle);
+        if (!core) return 0.0;
+        return core->CurrentPositionSeconds();
+    }
+
     //重中之重，动态注册表（但是原理比较简单）
     const JNINativeMethod kMethods[] = {
             {
@@ -412,6 +418,11 @@ void NativeSetGrayscale(
                 "nativeDuration",
                         "(J)D",
                         (void*) NativeDuration
+            },
+            {
+                    "nativeCurrentPosition",
+                    "(J)D",
+                    (void*) NativeCurrentPosition
             },
     };
 } // namespace
