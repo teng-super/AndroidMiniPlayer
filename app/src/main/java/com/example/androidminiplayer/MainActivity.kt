@@ -17,6 +17,7 @@ import android.widget.SeekBar
 import android.os.Handler
 import android.os.Looper
 import java.util.Locale
+import android.media.AudioManager
 class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
 
     companion object {
@@ -41,6 +42,10 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
 
     private var durationSeconds = 0.0
     private var foreground = false
+    private var pausedByAudioFocus = false
+    private var resumeAfterFocusGain = false
+    private var resumeAfterLifecycle = false//离开前Activity是否在正常播放
+    private lateinit var audioFocusHelper: AudioFocusHelper//保存我们刚刚创建的焦点管理对象。
 
     // 绑定主线程的 Handler，用于调度进度条的定时循环更新任务
     private val progressHandler = Handler(Looper.getMainLooper())
@@ -122,6 +127,11 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
         currentTimeText = findViewById(R.id.currentTimeText)
         durationText = findViewById(R.id.durationText)
 
+        audioFocusHelper = AudioFocusHelper(
+            this,
+            ::handleAudioFocusChange
+        )
+
         glSwitch.isChecked = true//默认选择GPU后端
 
         findViewById<Button>(
@@ -139,16 +149,24 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
         renderView.setOnClickListener {
 
             val p = player ?: return@setOnClickListener
+            if (!prepared)  return@setOnClickListener
 
-            if (!prepared) {
-                return@setOnClickListener
-            }
+            val shouldResume = userPaused || pausedByAudioFocus || resumeAfterLifecycle
 
-            if (userPaused) {
+            if (shouldResume) {
+                if (!audioFocusHelper.requestFocus()) {
+                    statusText.text = "无法获取音频焦点"
+                    return@setOnClickListener
+                }
+
                 p.resume()
 
                 userPaused = false
                 statusText.text = "playing"
+                pausedByAudioFocus = false
+                resumeAfterFocusGain = false
+                resumeAfterLifecycle = false
+
 
                 // 恢复播放：隐藏暂停图标
                 pauseOverlay.visibility = View.GONE
@@ -158,6 +176,9 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
 
                 userPaused = true
                 statusText.text = "paused"
+                pausedByAudioFocus = false
+                resumeAfterFocusGain = false
+                resumeAfterLifecycle = false
 
                 //暂停播放：显示暂停图标
                 pauseOverlay.visibility = View.VISIBLE
@@ -196,6 +217,12 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
 
             // 4. 获取用户选择的渲染后端
             val useGl = glSwitch.isChecked
+
+            //申请音频焦点
+            if (!audioFocusHelper.requestFocus()) {
+                statusText.text = "无法获取音频焦点"
+                return@setOnClickListener
+            }
 
             // 5. 创建播放器
             val p = MiniPlayer(this, useGl)
@@ -267,6 +294,40 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
 
     }
 
+    private fun handleAudioFocusChange(change: Int) {
+        when (change) {
+
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                if (!prepared || !foreground || userPaused) return
+
+                pausedByAudioFocus = true
+                resumeAfterFocusGain = false
+
+                player?.pause()
+            }
+
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                if (!prepared || !foreground || userPaused) return
+
+                pausedByAudioFocus = true
+                resumeAfterFocusGain = true
+
+                player?.pause()
+            }
+
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                if (!pausedByAudioFocus || !resumeAfterFocusGain ||
+                    !prepared || !foreground || userPaused) return
+
+                pausedByAudioFocus = false
+                resumeAfterFocusGain = false
+
+                player?.resume()
+            }
+        }
+    }
+
     // FFmpeg 初始化完成后的回调
     override fun onPrepared(width: Int, height: Int) {
         prepared = true
@@ -294,6 +355,9 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
         seekInFlight = false
         seekBar.isEnabled = false
         prepared = false
+        pausedByAudioFocus = false
+        resumeAfterFocusGain = false
+        resumeAfterLifecycle = false
         statusText.text = "completed"
     }
 
@@ -325,29 +389,60 @@ class MainActivity : AppCompatActivity(), MiniPlayer.Listener {
         seekInFlight = false
         seekBar.isEnabled = false
 
+        pausedByAudioFocus = false
+        resumeAfterFocusGain = false
+        resumeAfterLifecycle = false
+
         statusText.text = "error $code: $message"
     }
 
+    // App 切回前台时触发的生命周期函数（如从后台切回 App、解锁屏幕等）
     override fun onStart() {
         super.onStart()
-        foreground = true
-        if (!userPaused) player?.resume()
+        foreground = true // 1. 标记当前 App 已回到前台活跃状态
+
+        // 2. 判断切回前台后是否需要自动恢复播放：
+        // 只有当【离开前视频正在正常播放 (resumeAfterLifecycle == true)】且【视频已准备就绪 (prepared == true)】才自动恢复
+        if (resumeAfterLifecycle && prepared) {
+            // 重新向 Android 系统申请音频焦点
+            if (audioFocusHelper.requestFocus()) {
+                player?.resume() // 成功拿到焦点后，恢复底层音视频解码与渲染
+                resumeAfterLifecycle = false // 重置标志位（消费掉恢复意图），防止重复恢复
+
+                statusText.text = "playing"
+                pauseOverlay.visibility = View.GONE // 恢复播放，隐藏中间的暂停图标
+            }
+        }
+
+        // 3. 重新开启进度条与时间的 250ms 定时轮询更新
         startProgressUpdates()
     }
 
+    // App 退到后台时触发的生命周期函数（如按 Home 键、切换到其他 App、锁屏等）
     override fun onStop() {
-        foreground = false
-        stopProgressUpdates()
-        player?.pause()
+        // 1. 【核心计算】：在真正离开前，提前记录“切回前台后要不要自动恢复播放”
+        // 逻辑：只有当【视频已准备就绪】且【用户自己没点暂停(!userPaused)】且【不是因为音频焦点打断(!pausedByAudioFocus)】时，切回前台才自动恢复
+        resumeAfterLifecycle = prepared && !userPaused && !pausedByAudioFocus
+
+        foreground = false // 2. 标记当前 App 已离开前台
+        stopProgressUpdates() // 3. 停止进度条定时轮询，节省手机 CPU 算力与电量
+
+        player?.pause() // 4. 暂停底层 Native 音视频解码与播放
+        audioFocusHelper.abandonFocus() // 5. 主动向 Android 系统归还/释放音频焦点
+
         super.onStop()
     }
 
     override fun onDestroy() {
         foreground = false
         stopProgressUpdates()
+
+        audioFocusHelper.abandonFocus()
+
         renderView.player = null
         player?.release()
         player = null
+
         super.onDestroy()
     }
 
